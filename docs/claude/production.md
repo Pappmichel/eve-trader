@@ -204,6 +204,19 @@ deliver" hint; marking `done` stays manual. Cached Build / Asset plans
 are kept but flagged `stale` when integrated demand changes (D9). Schema change is
 `ADD COLUMN IF NOT EXISTS` on the existing `docs/special_orders_schema.sql`.
 
+## Slot split adds up to exactly the ready runs (fixed 2026-12-05)
+
+The Asset-Optimized list's "Split Into" never asks for more runs than
+`runs_ready_now`. `engine._slot_split` returns `(runs_per_slot,
+slots_at_runs_per_slot)`: that many slots run `runs_per_slot`, the rest one
+run less. Caps are the slot days target and, for capacity-mode reactions,
+the solver's runs per job. When a cap binds, every slot runs the cap and the
+rest waits. Before the fix every slot got `ceil(ready / slots)`, and
+reactions got the solver's full job size per slot (`ceil(ready /
+runs_per_job)` slots x `runs_per_job`). On 2026-12-05 the last job of many
+reactions on production therefore could not start for lack of inputs. Do
+not go back to "slots x runs_per_slot".
+
 ## Max buildable now (Special Orders page)
 
 `production/max_buildable.py` (`do_max_buildable`, `POST /api/production/

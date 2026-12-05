@@ -355,12 +355,19 @@ class AssetPlanJob:
     # Components/Capital Components - user request 2026-08-15) and only when
     # runs_ready_now > 0 (nothing to split otherwise) - None everywhere else.
     recommended_slots: Optional[int] = None
-    # Runs to queue on each recommended slot (engine._runs_per_slot): ready
-    # runs spread evenly, capped so one slot never runs longer than
-    # ProductionConfig.asset_plan_slot_days_target. When the cap bites,
-    # recommended_slots x runs_per_slot < runs_ready_now and the rest waits
-    # for the next round. None whenever recommended_slots is 0 or None.
+    # Runs to queue on the fullest recommended slot (engine._slot_split):
+    # ready runs spread so the split adds up to exactly runs_ready_now,
+    # capped so one slot never runs longer than
+    # ProductionConfig.asset_plan_slot_days_target (and, for capacity-mode
+    # reactions, never more than the solver's runs per job). When a cap
+    # bites, every slot runs runs_per_slot and the rest waits for the next
+    # round. None whenever recommended_slots is 0 or None.
     runs_per_slot: Optional[int] = None
+    # How many of the recommended slots run runs_per_slot; the other
+    # recommended_slots - slots_at_runs_per_slot run one run less. Together
+    # they never ask for more runs than runs_ready_now (2026-12-05: a plain
+    # slots x runs_per_slot did, and the last job lacked inputs).
+    slots_at_runs_per_slot: Optional[int] = None
     # Calendar days one slot of the recommended split runs
     # (runs_per_slot x time per run / 86400) - never above the days target
     # unless a single run is longer than it. Always

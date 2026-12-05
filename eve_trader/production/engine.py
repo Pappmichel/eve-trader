@@ -4494,7 +4494,7 @@ def _allocate_slots_min_makespan(
     target_seconds is a maximum per slot, not a reason to leave slots free
     (user request 2026-10-10): apart from step 2 it does not change this
     split (which already keeps the longest slot as short as possible), only
-    how many runs go on each slot - see _runs_per_slot.
+    how many runs go on each slot - see _slot_split.
 
     Returns {job_type_id: slots}, one entry per input claim, summing to at
     most `available`."""
@@ -4538,7 +4538,7 @@ def _allocate_slots_min_makespan(
                 break
             type_id, ready_seconds, runs = claim[0], claim[1], claim[2]
             # Slightly inflated so float noise can never make this cap one run
-            # larger than the one _runs_per_slot later applies.
+            # larger than the one _slot_split later applies.
             seconds_per_run = ready_seconds / runs * (1 + 1e-9)
             fits = max(1, int(target_seconds // seconds_per_run)) if seconds_per_run > 0 else runs
             needed = min(runs, math.ceil(priority_runs(claim) / fits))
@@ -4567,19 +4567,39 @@ def _allocate_slots_min_makespan(
     return allocated
 
 
+def _slot_split(runs_ready_now: int, slots: int, seconds_per_run: float,
+                target_seconds: float, max_runs: Optional[int] = None) -> tuple[int, int]:
+    """(runs_per_slot, slots_at_runs_per_slot) for a job's recommended slots.
+
+    The split adds up to exactly runs_ready_now: slots_at_runs_per_slot
+    slots run runs_per_slot, the other slots one run less. A plain
+    ceil(ready / slots) on every slot asked for up to slots - 1 runs more
+    than the inputs cover, and capacity-mode reactions queued the solver's
+    full job size on every slot (up to runs_per_job - 1 runs too many). On
+    2026-12-05 the last job of many reactions could not start for lack of
+    inputs because of that.
+
+    Caps: target_seconds (ProductionConfig.asset_plan_slot_days_target, a
+    hard maximum per slot, user request 2026-10-10) and max_runs (the
+    reaction solver's job size). When a cap binds, every slot runs the cap
+    and the runs over it wait for the next round. At least one run, even
+    if a single run is longer than the target (nothing smaller can be
+    queued). target_seconds <= 0 = no time cap."""
+    even = math.ceil(runs_ready_now / slots)
+    cap: Optional[int] = None
+    if target_seconds > 0 and seconds_per_run > 0:
+        cap = max(1, int(target_seconds // seconds_per_run))
+    if max_runs is not None and max_runs > 0:
+        cap = max_runs if cap is None else min(cap, max_runs)
+    if cap is not None and even > cap:
+        return cap, slots
+    return even, runs_ready_now - (even - 1) * slots
+
+
 def _runs_per_slot(runs_ready_now: int, slots: int, seconds_per_run: float,
                    target_seconds: float) -> int:
-    """Runs to queue on each of a job's recommended slots: its ready runs
-    spread evenly (ceil), but never more than fit into target_seconds
-    (ProductionConfig.asset_plan_slot_days_target - a hard maximum per slot,
-    user request 2026-10-10). When the free slots can't fit every ready run
-    within the target, the runs over the cap simply wait for the next
-    round. At least one run, even if a single run is longer than the
-    target (nothing smaller can be queued). target_seconds <= 0 = no cap."""
-    even = math.ceil(runs_ready_now / slots)
-    if target_seconds <= 0 or seconds_per_run <= 0:
-        return even
-    return max(1, min(even, int(target_seconds // seconds_per_run)))
+    """Largest run count on any of the job's slots - see _slot_split."""
+    return _slot_split(runs_ready_now, slots, seconds_per_run, target_seconds)[0]
 
 
 def _merge_asset_plan_blockers(
@@ -4826,7 +4846,7 @@ def plan_asset_optimized(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
     (_free_slots_by_category), split so the pool's ready work finishes as
     early as possible (_allocate_slots_min_makespan; capped per job by
     runs_ready_now), plus runs_per_slot (capped so no slot runs longer than
-    cfg.asset_plan_slot_days_target, see _runs_per_slot). Also always fills
+    cfg.asset_plan_slot_days_target, see _slot_split). Also always fills
     days_to_complete_at_recommended_slots whenever recommended_slots is set
     and > 0, in both modes.
 
@@ -5503,6 +5523,21 @@ def plan_asset_optimized(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
                 if ready_runs <= 0 or runs_per_job <= 0:
                     return 0
                 return int(math.ceil(ready_runs / runs_per_job))
+
+            def _set_reaction_split(job: AssetPlanJob, seconds_per_run: float) -> None:
+                # Slots from the solver's job size, runs spread so the
+                # split adds up to exactly the ready runs (_slot_split).
+                job.recommended_slots = _ready_slots(job.runs_ready_now)
+                if not job.recommended_slots:
+                    job.runs_per_slot = None
+                    job.slots_at_runs_per_slot = None
+                    job.days_to_complete_at_recommended_slots = None
+                    return
+                job.runs_per_slot, job.slots_at_runs_per_slot = _slot_split(
+                    job.runs_ready_now, job.recommended_slots, seconds_per_run, 0.0,
+                    max_runs=runs_per_job)
+                job.days_to_complete_at_recommended_slots = job.runs_per_slot * seconds_per_run / 86400
+
             existing = jobs.get(job_key)
             if existing is None:
                 jobs[job_key] = AssetPlanJob(
@@ -5520,12 +5555,8 @@ def plan_asset_optimized(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
                     formulas_owned=recipe.owned_formulas,
                     formulas_needed=alloc.jobs,
                     material_mult=material_mult,
-                    recommended_slots=_ready_slots(ready),
-                    runs_per_slot=runs_per_job if ready > 0 else None,
-                    days_to_complete_at_recommended_slots=(
-                        (runs_per_job * (base_time * time_mult) / 86400)
-                        if _ready_slots(ready) > 0 else None),
                 )
+                _set_reaction_split(jobs[job_key], base_time * time_mult)
                 (jobs[job_key].home_sell_price,
                  jobs[job_key].profit_per_unit) = home_sell_and_profit(
                     recipe.product_type_id, cost_memo.get(recipe.product_type_id), home, cfg)
@@ -5539,11 +5570,7 @@ def plan_asset_optimized(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
                 existing.formulas_needed = alloc.jobs
                 if existing.stock_coverage is None:
                     existing.stock_coverage = _reaction_coverage(recipe.product_type_id, final_coverage)
-                existing.recommended_slots = _ready_slots(existing.runs_ready_now)
-                existing.runs_per_slot = runs_per_job if existing.runs_ready_now > 0 else None
-                existing.days_to_complete_at_recommended_slots = (
-                    (runs_per_job * (base_time * time_mult) / 86400)
-                    if existing.recommended_slots else None)
+                _set_reaction_split(existing, base_time * time_mult)
 
         if input_seed:
             # Manufacture / buy non-reaction inputs (fuel blocks, moon mats).
@@ -5616,7 +5643,7 @@ def plan_asset_optimized(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
             j.recommended_slots = allocation[j.type_id]
             if not j.recommended_slots:
                 continue
-            j.runs_per_slot = _runs_per_slot(
+            j.runs_per_slot, j.slots_at_runs_per_slot = _slot_split(
                 j.runs_ready_now, j.recommended_slots, j.job_time_seconds / j.job_runs, target_seconds)
             j.days_to_complete_at_recommended_slots = (
                 j.runs_per_slot * (j.job_time_seconds / j.job_runs) / 86400)

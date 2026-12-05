@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import type { AssetPlanJob } from '../../api/types'
 import { blockedRunsTitle } from './assetPlanBlockers'
+import { slotSplit, slotSplitRunsText } from './assetPlanSlotSplit'
 
 function job(partial: Partial<AssetPlanJob>): AssetPlanJob {
   return {
@@ -56,5 +57,30 @@ describe('blockedRunsTitle', () => {
       'Fulleroferrocene: 12,480 missing\n'
       + 'Dysprosium: 60 missing (40 of 100 on hand for this job)',
     )
+  })
+})
+
+describe('slotSplit', () => {
+  const fmt = (n: number) => String(n)
+
+  it('adds up to exactly the ready runs', () => {
+    const split = slotSplit(job({ runs_ready_now: 301, runs_per_slot: 151, slots_at_runs_per_slot: 1 }), 2)
+    expect(split).toEqual({ groups: [[1, 151], [1, 150]], waiting: 0 })
+    expect(slotSplitRunsText(split.groups, fmt)).toBe('1 × 151 + 1 × 150')
+  })
+
+  it('shows a single group when every slot runs the same', () => {
+    const split = slotSplit(job({ runs_ready_now: 300, runs_per_slot: 150, slots_at_runs_per_slot: 2 }), 2)
+    expect(slotSplitRunsText(split.groups, fmt)).toBe('× 150 runs')
+  })
+
+  it('reports the runs over the slot-target cap as waiting', () => {
+    const split = slotSplit(job({ runs_ready_now: 500, runs_per_slot: 222, slots_at_runs_per_slot: 2 }), 2)
+    expect(split.waiting).toBe(56)
+  })
+
+  it('treats a plan without slots_at_runs_per_slot as all slots full', () => {
+    const split = slotSplit(job({ runs_ready_now: 10, runs_per_slot: 3 }), 4)
+    expect(split).toEqual({ groups: [[4, 3]], waiting: 0 })
   })
 })

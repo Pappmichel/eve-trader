@@ -514,7 +514,9 @@ def test_asset_plan_recommends_only_startable_jobs(monkeypatch, reaction_bom, te
             assert job.recommended_slots in (0, None)
         else:
             assert job.runs_per_slot and job.runs_per_slot > 0
-            assert job.recommended_slots == math.ceil(job.runs_ready_now / job.runs_per_slot)
+            slots, per, at_max = job.recommended_slots, job.runs_per_slot, job.slots_at_runs_per_slot
+            # The split asks for exactly the ready runs, never more.
+            assert at_max * per + (slots - at_max) * (per - 1) == job.runs_ready_now
             assert job.recommended_slots <= job.formulas_needed
 
 
