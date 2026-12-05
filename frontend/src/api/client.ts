@@ -155,6 +155,7 @@ export const tradingApi = {
   feeSuggestions: () => get<T.TradingFeeSuggestions>('/api/trading/fee-suggestions'),
   updateSettings: (s: Partial<T.TradingSettings>) => post<T.TradingSettings>('/api/trading/settings', s),
   esiSyncTime: () => get<{ synced_at: string | null }>('/api/trading/esi/sync-time'),
+  esiKindSyncTimes: () => get<T.EsiKindSyncTimes>('/api/trading/esi/kind-sync-times'),
 
   buildUniverse: () => post<{ count: number }>('/api/trading/universe/build'),
   buildFocused: () => post<{ count: number }>('/api/trading/universe/focus'),
@@ -372,6 +373,7 @@ export const productionApi = {
   removeCharacter: (roleKey: string) => del(`/api/production/auth/character/${roleKey}`),
   syncEsi: () => post<Record<string, unknown>>('/api/production/esi/sync'),
   esiSyncTime: () => get<{ synced_at: string | null }>('/api/production/esi/sync-time'),
+  esiKindSyncTimes: () => get<T.EsiKindSyncTimes>('/api/production/esi/kind-sync-times'),
 
   addStockTarget: (req: {
     type_name: string
@@ -603,6 +605,7 @@ export const doctrineApi = {
   syncContractsStatus: () => get<T.PipelineRunStatus>('/api/doctrine/sync/status'),
   validateContracts: () => post<{ revalidated: number }>('/api/doctrine/validate'),
   syncTime: () => get<{ synced_at: string | null }>('/api/doctrine/sync-time'),
+  kindSyncTimes: () => get<T.EsiKindSyncTimes>('/api/doctrine/kind-sync-times'),
 
   syncAssets: () => post<{ characters: Record<string, unknown>; corporations: Record<string, unknown> }>('/api/doctrine/assets/sync'),
   assetSyncTime: () => get<{ synced_at: string | null }>('/api/doctrine/assets/sync-time'),
@@ -726,6 +729,7 @@ export const stationTradingApi = {
   updateSettings: (s: Partial<T.StationTradingSettings>) =>
     post<T.StationTradingSettings>('/api/station-trading/settings', s),
   esiSyncTime: () => get<{ synced_at: string | null }>('/api/station-trading/esi/sync-time'),
+  esiKindSyncTimes: () => get<T.EsiKindSyncTimes>('/api/station-trading/esi/kind-sync-times'),
 
   traderCharacters: () => get<T.ProducerCharacter[]>('/api/station-trading/trader-characters'),
   removeCharacter: (roleKey: string) => del(`/api/station-trading/auth/character/${roleKey}`),

@@ -16,6 +16,7 @@ import { JobProgress } from '../../components/JobProgress'
 import { dateTime } from '../../format'
 import { ToolHeader } from '../../components/ToolHeader'
 import CcpNotice from '../../components/CcpNotice'
+import { EsiKindSyncTimes } from '../../components/EsiKindSyncTimes'
 
 // The four Daily-Workflow/Candidate-Setup buttons below all run through
 // useTradingPipelineJob's shared background-job lock, not useAction, so
@@ -134,6 +135,9 @@ export default function TradingLayout() {
             <Text size="xs" c="dimmed">
               Time of the last run that fetched live ESI data (Refresh Shortlist / Search+Add+Clean Up / Pipeline).
             </Text>
+            <Text size="xs" c="dimmed" mt="xs" mb={4}>Shared character data, per endpoint:</Text>
+            <EsiKindSyncTimes queryKey={['trading', 'esi-kind-sync-times']}
+              queryFn={tradingApi.esiKindSyncTimes} />
           </div>
 
           <Divider />

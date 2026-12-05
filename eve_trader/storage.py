@@ -4518,6 +4518,30 @@ def newest_esi_freshness_success_for_tool(
     return ts.isoformat() if hasattr(ts, "isoformat") else str(ts)
 
 
+def esi_freshness_by_kind_for_tool(tool_key: str) -> dict[str, tuple[Optional[str], int, int]]:
+    """Per data kind shared with `tool_key`: `(newest data state, owners
+    sharing it, owners whose last attempt failed)`. The data state is the
+    same as `newest_esi_freshness_success_for_tool` (`data_as_of`, else
+    `last_success_at`), so that header readout equals the newest kind here.
+    A kind nobody shares with the tool is absent; a shared kind that never
+    succeeded has None."""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT s.data_kind, MAX(COALESCE(f.data_as_of, f.last_success_at)), COUNT(*), "
+            "COUNT(*) FILTER (WHERE f.last_error IS NOT NULL) "
+            "FROM esi_sharing s LEFT JOIN esi_freshness f ON f.tenant_id = s.tenant_id "
+            "AND f.owner_type = s.owner_type AND f.owner_id = s.owner_id AND f.data_kind = s.data_kind "
+            "WHERE s.tool_key = ? GROUP BY s.data_kind",
+            (tool_key,),
+        ).fetchall()
+    out = {}
+    for kind, newest, shared, failing in rows:
+        if newest is not None and hasattr(newest, "isoformat"):
+            newest = newest.isoformat()
+        out[kind] = (newest, int(shared), int(failing))
+    return out
+
+
 def _wallet_corp_divisions_to_replace(
     rows: list[tuple], divisions: Optional[list[int]],
 ) -> list[int]:

@@ -11,6 +11,7 @@ const RESULT_KEYS: string[][] = [
   ['trading', 'candidates', 'new'],
   ['trading', 'kpis'],
   ['trading', 'esi-sync-time'],
+  ['trading', 'esi-kind-sync-times'],
   ['trading', 'trades', 'realized'],
   ['trading', 'realized'],
 ]

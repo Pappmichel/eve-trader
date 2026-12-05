@@ -4790,3 +4790,17 @@ export interface ImportPlanRequest {
   budget_isk: number | null
   volume_m3: number | null
 }
+
+// GET /api/<tool>/esi/kind-sync-times: one row per ESI data kind the tool
+// consumes, newest data state over the owners sharing it with the tool.
+export interface EsiKindSyncTime {
+  key: string
+  label: string
+  synced_at: string | null
+  shared_owners: number
+  failing_owners: number
+}
+
+export interface EsiKindSyncTimes {
+  kinds: EsiKindSyncTime[]
+}

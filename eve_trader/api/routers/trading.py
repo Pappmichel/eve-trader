@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from .. import schemas
 from ..partial import partial_model
 from ... import actions, storage, timeutil
+from ...esi_data import actions as esi_actions
 from ...actions import ActionError
 from ...config import TRADING_CONFIG
 from ...trade_realized import actions as trade_realized_actions
@@ -190,6 +191,12 @@ def get_fee_suggestions():
 @router.get("/esi/sync-time")
 def get_esi_sync_time():
     return {"synced_at": storage.get_esi_sync_time("trading")}
+
+
+@router.get("/esi/kind-sync-times")
+def get_esi_kind_sync_times():
+    # Per data kind, from esi_freshness - no live ESI.
+    return _wrap(esi_actions.do_tool_kind_sync_times, tool_key="trading")
 
 
 @router.get("/kpis")

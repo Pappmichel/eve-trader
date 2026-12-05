@@ -178,6 +178,35 @@ def test_newest_esi_freshness_success_for_tool_reads_only_shared_pairs(tenant_pa
         assert storage.newest_esi_freshness_success_for_tool("production") is None
 
 
+def test_esi_freshness_by_kind_for_tool(tenant_pair):
+    tenant_a, tenant_b = tenant_pair
+    with storage.tenant_context(tenant_a):
+        assert storage.esi_freshness_by_kind_for_tool("production") == {}
+        storage.upsert_esi_sharing("character", 1, "assets", "production")
+        storage.upsert_esi_sharing("character", 2, "assets", "production")
+        storage.upsert_esi_sharing("corporation", 9, "blueprints", "production")
+        storage.upsert_esi_sharing("character", 1, "contracts", "doctrine")
+        storage.upsert_esi_freshness("character", 1, "assets", success=True, now="2026-09-01T00:00:00+00:00")
+        storage.upsert_esi_freshness("character", 2, "assets", success=True, now="2026-09-04T00:00:00+00:00")
+        # A later failure keeps the 09-04 success but counts as failing.
+        storage.upsert_esi_freshness("character", 2, "assets", success=False, error="x",
+                                     now="2026-09-10T00:00:00+00:00")
+        storage.upsert_esi_freshness("character", 1, "contracts", success=True, now="2026-09-20T00:00:00+00:00")
+        # Fetched but not shared with production: ignored.
+        storage.upsert_esi_freshness("character", 3, "assets", success=True, now="2026-09-30T00:00:00+00:00")
+
+        out = storage.esi_freshness_by_kind_for_tool("production")
+        assert set(out) == {"assets", "blueprints"}
+        newest, shared, failing = out["assets"]
+        assert newest.startswith("2026-09-04") and (shared, failing) == (2, 1)
+        # Shared but never fetched.
+        assert out["blueprints"] == (None, 1, 0)
+        # Same basis as the header readout.
+        assert newest == storage.newest_esi_freshness_success_for_tool("production")
+    with storage.tenant_context(tenant_b):
+        assert storage.esi_freshness_by_kind_for_tool("production") == {}
+
+
 def test_capabilities_have_no_tool_key_column(_apply_esi_access_schema):
     with psycopg.connect(pg_helpers.OWNER_DSN) as conn:
         cols = {

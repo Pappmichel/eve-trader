@@ -51,6 +51,19 @@ null for this job) - `get_status()` itself is called nowhere in the UI
 since the Portfolio rework (`docs/PORTFOLIO_REWORK_PLAN.md`) removed that
 page's own "Background Scheduler" card; the function stays for Admin's
 possible future use.
+Tool sidebars read `esi_freshness` too. The single "ESI Sync" time of
+Production and Doctrine is `storage.newest_esi_freshness_success_for_tool`;
+below it (and in Trading and Station Trading) one row per data kind the tool
+consumes (`GET /api/<tool>/esi/kind-sync-times`, Doctrine
+`/api/doctrine/kind-sync-times`, `esi_data.actions.do_tool_kind_sync_times`
+over `storage.esi_freshness_by_kind_for_tool`). Kinds come from the registry
+(`consuming_tools`, live-only kinds left out), never a frontend list. Each
+row is the newest `COALESCE(data_as_of, last_success_at)` over the owners
+sharing that kind with the tool - the same basis as the single time, so
+that time is the newest row - plus how many sharing owners failed their
+last attempt (shown as a warning). Trading's single time stays the
+pipeline stamp (`esi_sync_state`); Ore & Minerals and Module Reprocessing
+consume no shared kind and show no rows.
 After `do_sync_due` the job runs Doctrine's `match_pending_contracts` for a
 tenant holding `doctrine` (`scheduler._sync_due_then_match`): the contracts
 fetcher stores new or status-changed contracts unmatched, and matching used

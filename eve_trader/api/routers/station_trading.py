@@ -13,6 +13,7 @@ from .. import schemas
 from ..partial import partial_model
 from ...actions import ActionError
 from ...station_trading import actions
+from ...esi_data import actions as esi_actions
 from ...station_trading import realized as station_realized
 from ...station_trading.config import STATION_TRADING_CONFIG
 from ... import storage
@@ -57,6 +58,12 @@ def get_settings():
 @router.get("/esi/sync-time")
 def get_esi_sync_time():
     return {"synced_at": storage.get_esi_sync_time("station_trading")}
+
+
+@router.get("/esi/kind-sync-times")
+def get_esi_kind_sync_times():
+    # Per data kind, from esi_freshness - no live ESI.
+    return _wrap(esi_actions.do_tool_kind_sync_times, tool_key="station_trading")
 
 
 # ------------------------------------------------------------------ writes

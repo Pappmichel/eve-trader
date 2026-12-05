@@ -13,6 +13,7 @@ import { dateTime } from '../../format'
 import { ToolHeader } from '../../components/ToolHeader'
 import { JobProgress } from '../../components/JobProgress'
 import CcpNotice from '../../components/CcpNotice'
+import { EsiKindSyncTimes } from '../../components/EsiKindSyncTimes'
 
 const TABS = [
   { path: '/doctrine', label: 'Overview' },
@@ -30,6 +31,7 @@ const TABS = [
 
 const SYNC_RESULT_KEYS: string[][] = [
   ['doctrine', 'status'], ['doctrine', 'contracts'], ['doctrine', 'contract-history'], ['doctrine', 'sync-time'],
+  ['doctrine', 'kind-sync-times'],
 ]
 const SYNC_LABELS = { sync_contracts: 'Refresh what I need' }
 
@@ -110,7 +112,7 @@ export default function DoctrineLayout() {
 
   const { data: assetSyncTime } = useQuery({ queryKey: ['doctrine', 'asset-sync-time'], queryFn: doctrineApi.assetSyncTime })
   const syncAssets = useAction('Sync Assets', doctrineApi.syncAssets, [
-    ['doctrine', 'stockpile'], ['doctrine', 'asset-sync-time'],
+    ['doctrine', 'stockpile'], ['doctrine', 'asset-sync-time'], ['doctrine', 'kind-sync-times'],
   ], { tier: 'live', effect: 'Refreshes the ESI asset snapshots shared with Doctrine.' })
 
   return (
@@ -129,6 +131,10 @@ export default function DoctrineLayout() {
               <Title order={6} c="dimmed" tt="uppercase">Contract Sync</Title>
               <Text size="xs" c="dimmed">{dateTime(syncTime?.synced_at)}</Text>
             </Group>
+            <div style={{ marginBottom: 'var(--mantine-spacing-xs)' }}>
+              <EsiKindSyncTimes queryKey={['doctrine', 'kind-sync-times']}
+                queryFn={doctrineApi.kindSyncTimes} kinds={['contracts', 'market_orders']} />
+            </div>
             <Tooltip
               label={`Refreshes the contract snapshots this tool is shared (runs as a background job with progress). ${TIER_COPY.live}`}
               multiline w={280}
@@ -163,6 +169,10 @@ export default function DoctrineLayout() {
               <Title order={6} c="dimmed" tt="uppercase">Asset Sync</Title>
               <Text size="xs" c="dimmed">{dateTime(assetSyncTime?.synced_at)}</Text>
             </Group>
+            <div style={{ marginBottom: 'var(--mantine-spacing-xs)' }}>
+              <EsiKindSyncTimes queryKey={['doctrine', 'kind-sync-times']}
+                queryFn={doctrineApi.kindSyncTimes} kinds={['assets']} />
+            </div>
             <Tooltip label={syncAssets.tooltip} disabled={!syncAssets.tooltip} multiline w={280}>
               <Button size="xs" leftSection={<IconRefresh size={14} />} rightSection={syncAssets.tierIcon}
                 onClick={() => syncAssets.mutate()} loading={syncAssets.isPending}>

@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from .. import schemas
 from ..partial import partial_model
 from ...doctrine import actions, parser
+from ...esi_data import actions as esi_actions
 from ...doctrine import realized as doctrine_realized
 from ...doctrine.actions import ActionError
 from ...actions import ConflictError
@@ -147,6 +148,12 @@ def validate_contracts():
 def get_sync_time():
     # Storage-only timestamp - no live ESI.
     return actions.do_get_esi_sync_time()
+
+
+@router.get("/kind-sync-times")
+def get_esi_kind_sync_times():
+    # Per data kind, from esi_freshness - no live ESI.
+    return _wrap(esi_actions.do_tool_kind_sync_times, tool_key="doctrine")
 
 
 @router.post("/assets/sync")
