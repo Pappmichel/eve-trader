@@ -74,7 +74,7 @@ export const QUICK_COMMANDS: QuickCommand[] = [
     goto: '/production/stock-targets',
     invalidate: [
       ['production', 'jobs'], ['production', 'slots'], ['production', 'market-status'], ['production', 'esi-sync-time'],
-      ['production', 'blueprints'], ['production', 'stock-value'],
+      ['production', 'esi-kind-sync-times'], ['production', 'blueprints'], ['production', 'stock-value'],
     ],
     run: () => productionApi.syncEsi(),
   },
@@ -105,7 +105,7 @@ export const QUICK_COMMANDS: QuickCommand[] = [
     toolKey: 'doctrine',
     effect: 'Refreshes the ESI asset snapshots shared with Doctrine.',
     goto: '/doctrine/stockpile',
-    invalidate: [['doctrine', 'stockpile'], ['doctrine', 'asset-sync-time']],
+    invalidate: [['doctrine', 'stockpile'], ['doctrine', 'asset-sync-time'], ['doctrine', 'kind-sync-times']],
     run: () => doctrineApi.syncAssets(),
   },
   {
@@ -115,7 +115,8 @@ export const QUICK_COMMANDS: QuickCommand[] = [
     toolKey: 'station_trading',
     effect: 'Scans Jita live via Goonmetrics/ESI for new spread candidates and reprices the shortlist.',
     goto: '/station-trading/shortlist',
-    invalidate: [['station-trading', 'shortlist'], ['station-trading', 'esi-sync-time']],
+    invalidate: [['station-trading', 'shortlist'], ['station-trading', 'esi-sync-time'],
+      ['station-trading', 'esi-kind-sync-times']],
     run: () => stationTradingApi.refreshShortlist(),
   },
   {

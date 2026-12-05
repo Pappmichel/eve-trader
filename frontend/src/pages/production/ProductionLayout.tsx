@@ -9,6 +9,7 @@ import { useRoleCharacters } from '../../hooks/useRoleCharacters'
 import { dateTime } from '../../format'
 import { ToolHeader } from '../../components/ToolHeader'
 import CcpNotice from '../../components/CcpNotice'
+import { EsiKindSyncTimes } from '../../components/EsiKindSyncTimes'
 
 const TABS = [
   { path: '/production', label: 'Overview' },
@@ -57,7 +58,7 @@ export default function ProductionLayout() {
   )
   const syncEsi = useAction('Refresh what I need', productionApi.syncEsi, [
     ['production', 'jobs'], ['production', 'slots'], ['production', 'market-status'], ['production', 'esi-sync-time'],
-    ['production', 'blueprints'], ['production', 'stock-value'],
+    ['production', 'esi-kind-sync-times'], ['production', 'blueprints'], ['production', 'stock-value'],
   ], { tier: 'live', effect: 'Refreshes the ESI snapshots shared with Production.' })
   const refreshPlan = useAction('Refresh Production', productionApi.refreshPlan, [
     ['production', 'plan'], ['production', 'stock-targets'], ['production', 'logistics'],
@@ -113,6 +114,10 @@ export default function ProductionLayout() {
                 <Title order={6} c="dimmed" tt="uppercase">ESI Sync</Title>
                 <Text size="xs" c="dimmed">{dateTime(syncTime?.synced_at)}</Text>
               </Group>
+              <div style={{ marginBottom: 'var(--mantine-spacing-xs)' }}>
+                <EsiKindSyncTimes queryKey={['production', 'esi-kind-sync-times']}
+                  queryFn={productionApi.esiKindSyncTimes} />
+              </div>
               {characters.length === 0 && (
                 <Text size="xs" c="dimmed" mb="xs">
                   Share Assets, Jobs, Blueprints, Market Orders, and Skills with Production on the Characters page.

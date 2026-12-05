@@ -10,6 +10,7 @@ import { useRoleCharacters } from '../../hooks/useRoleCharacters'
 import { dateTime } from '../../format'
 import { ToolHeader } from '../../components/ToolHeader'
 import CcpNotice from '../../components/CcpNotice'
+import { EsiKindSyncTimes } from '../../components/EsiKindSyncTimes'
 
 const TABS = [
   { path: '/station-trading', label: 'Overview' },
@@ -35,6 +36,7 @@ export default function StationTradingLayout() {
   )
   const refreshShortlist = useAction('Refresh Shortlist', stationTradingApi.refreshShortlist, [
     ['station-trading', 'shortlist'], ['station-trading', 'esi-sync-time'],
+    ['station-trading', 'esi-kind-sync-times'],
   ], { tier: 'live', effect: 'Scans Jita live via Goonmetrics/ESI for new spread candidates and reprices the shortlist.' })
 
   return (
@@ -65,6 +67,10 @@ export default function StationTradingLayout() {
                 Buying and selling on Jita&apos;s own order book. Share Skills and Market Orders
                 with Station Trading on the Characters page.
               </Text>
+              <div style={{ marginBottom: 'var(--mantine-spacing-xs)' }}>
+                <EsiKindSyncTimes queryKey={['station-trading', 'esi-kind-sync-times']}
+                  queryFn={stationTradingApi.esiKindSyncTimes} />
+              </div>
               {characters.map((c) => (
                 <Text key={c.role_key} size="sm" fw={600} mb={4}>{c.character_name}</Text>
               ))}

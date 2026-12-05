@@ -26,6 +26,7 @@ from ..partial import partial_model
 from ... import storage
 from ...actions import ConflictError
 from ...production import actions
+from ...esi_data import actions as esi_actions
 from ...production.actions import ActionError
 from ...production.config import PRODUCTION_CONFIG
 from ..schemas import LongText, NameText, ShortTextList, UrlText
@@ -772,6 +773,12 @@ def sync_esi():
 def get_esi_sync_time():
     # Storage-only timestamp - no live ESI.
     return actions.do_get_esi_sync_time()
+
+
+@router.get("/esi/kind-sync-times")
+def get_esi_kind_sync_times():
+    # Per data kind, from esi_freshness - no live ESI.
+    return _wrap(esi_actions.do_tool_kind_sync_times, tool_key="production")
 
 
 @router.post("/unlisted-stock/check")

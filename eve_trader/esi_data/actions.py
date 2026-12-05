@@ -136,6 +136,24 @@ def do_list_freshness() -> list[dict]:
     ]
 
 
+def do_tool_kind_sync_times(tool_key: str) -> dict:
+    """Each ESI data kind `tool_key` consumes (registry order, live-only
+    kinds left out) with its newest data state over the owners sharing it
+    with the tool. Feeds the per-endpoint list in the tool sidebars; the
+    tool key is a string, no tool package is imported."""
+    by_kind = storage.esi_freshness_by_kind_for_tool(tool_key)
+    kinds = []
+    for kind in OWNED_DATA_KINDS:
+        if kind.live_only or tool_key not in kind.consuming_tools:
+            continue
+        synced_at, shared, failing = by_kind.get(kind.key, (None, 0, 0))
+        kinds.append({
+            "key": kind.key, "label": kind.label, "synced_at": synced_at,
+            "shared_owners": shared, "failing_owners": failing,
+        })
+    return {"kinds": kinds}
+
+
 def do_list_capabilities() -> list[dict]:
     return [
         {"character_id": cid, "capability_key": key}
