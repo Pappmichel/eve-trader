@@ -323,10 +323,15 @@ breaks a job's `fit`, the job count grows by one only when a slot is free,
 otherwise the run is dropped and the unit bought.
 
 **Chaining comparison (D10).** For each product whose W1 demand needs bought
-reaction inputs or a bought product, compare the continuous LP objective with
-no defer (same basis as the shadow-price LP) against one with `defer[p] =
-demand1[p]`. ISK saved by waiting is `max(0, base - wait)`; the deferred units
-are the delay. The user's choice per product is stored
+reaction inputs or a bought product, compare the continuous LP with no defer
+(same basis as the shadow-price LP) against one with `defer[p] = demand1[p]`
+and the base solve's shorts fixed. ISK saved by waiting is the difference in
+**real ISK** (`_real_cost`: fees, formulas, purchases at market price, minus the
+carry credit) and may be negative; the deferred units are the delay. Revised
+2026-12-06: it used to be `max(0, base - wait)` on the objectives, which also
+price open buffer units at buy price plus the end-product premium. Deferring the
+need let stock cover the buffer, so that premium-weighted short vanished
+(Ferrogel showed 88 B saved while waiting really cost about 3 B more). The user's choice per product is stored
 (`reaction_chain_choice`, per tenant and type, `buy` / `wait`, missing = buy)
 and sets the `defer` bound in the main solve.
 
