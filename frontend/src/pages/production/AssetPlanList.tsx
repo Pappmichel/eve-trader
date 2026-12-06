@@ -13,6 +13,7 @@ import ReactionCapacityPanel from './ReactionCapacityPanel'
 import { useAction } from '../../hooks/useAction'
 import { duration, isk, pct, qty } from '../../format'
 import { blockedRunsTitle } from './assetPlanBlockers'
+import { slotSplit, slotSplitRunsText } from './assetPlanSlotSplit'
 import { SellSideDetail } from './SellSideDetail'
 
 const CATEGORY_UNKNOWN = 'no category'
@@ -202,8 +203,7 @@ export default function AssetPlanList() {
         const row = i.row.original
         const n = i.getValue() as number | null
         if (n === null || n <= 0) return '–'
-        const perSlot = row.runs_per_slot ?? Math.ceil(row.runs_ready_now / n)
-        const waiting = Math.max(0, row.runs_ready_now - n * perSlot)
+        const { groups, waiting } = slotSplit(row, n)
         const days = row.days_to_complete_at_recommended_slots
         const daysText = days == null ? '' : `, ~${days.toFixed(1)}d`
         const target = settings?.asset_plan_slot_days_target
@@ -212,7 +212,7 @@ export default function AssetPlanList() {
         const unlockText = row.unlock_time_seconds > 0 ? `, unlocks ~${duration(row.unlock_time_seconds)}` : ''
         return (
           <Text size="sm" c={missed ? 'warn' : undefined}>
-            {n} slot{n === 1 ? '' : 's'} (~{qty(perSlot)} each{daysText}{waitingText}{unlockText})
+            {n} slot{n === 1 ? '' : 's'} ({slotSplitRunsText(groups, qty)}{daysText}{waitingText}{unlockText})
           </Text>
         )
       },
@@ -363,7 +363,8 @@ export default function AssetPlanList() {
         Capital Components only) recommends how many of your currently-free character job slots to queue this
         job's ready runs across in parallel, chosen so all ready jobs together finish as early as possible: every
         job gets one slot, then each extra slot goes to whichever job would currently take longest per slot (never
-        more slots than ready runs). If you have fewer free slots than jobs, jobs that unlock blocked work elsewhere
+        more slots than ready runs). The runs are spread so the slots together ask for exactly the ready runs, e.g.
+        "2 slots (1 × 151 + 1 × 150)" for 301 ready runs, so every recommended job has its inputs. If you have fewer free slots than jobs, jobs that unlock blocked work elsewhere
         in the plan start first ("unlocks ~Xh" in the cell), then the longest ones; the rest show "–" and wait for
         a slot to free up. Every free slot is used. The Slot target is a maximum per slot: it never leaves slots
         free, but each slot only gets as many runs as fit into the target ("~Nd" = how long one slot runs). If your

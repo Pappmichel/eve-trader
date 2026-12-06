@@ -7,7 +7,9 @@ excluded-character busy-slot filtering.
 """
 from __future__ import annotations
 
+import math
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -601,14 +603,39 @@ def test_chaining_comparison_reports_positive_saving_for_wait():
     plan = solve(layer, window)
 
     assert plan.chaining
-    for comp in plan.chaining:
-        assert comp.isk_saved_by_waiting >= 0
     comp = next(c for c in plan.chaining if c.product_type_id == 20)
     assert comp.preferred == "buy"  # default
+    # Buying 100 units at 1 M vs reacting them from cheap intermediates.
     assert comp.isk_saved_by_waiting > 0
     assert comp.units_delayed == pytest.approx(100.0)
-    # Like-for-like: both sides are continuous LP objectives.
-    assert comp.wait_cost <= comp.buy_now_cost + 1e-6
+    assert comp.isk_saved_by_waiting == pytest.approx(comp.buy_now_cost - comp.wait_cost)
+
+
+def test_chaining_saving_is_real_isk_not_the_premium_weighted_buffer():
+    # 2026-12-06, Ferrogel on production: the open overbuild buffer is
+    # priced at buy price + end-product premium in the objective. Deferring
+    # the need let on-hand stock cover the buffer, the premium-weighted
+    # short vanished and the row showed 88 B "saved" while waiting really
+    # cost more. The saving must be real ISK only.
+    intermediate = _recipe("i", 10, seconds=86400, fee=50.0, formulas=5,
+                           outputs={10: 100.0}, inputs={9000: 1.0})
+    final = _recipe("f", 20, seconds=86400, fee=50.0, formulas=5,
+                    outputs={20: 100.0}, inputs={10: 100.0})
+    layer = ReactionLayer(recipes=[intermediate, final])
+    window = replace(
+        _window({20: 400.0}, slots=10, on_hand={20: 50.0, 9000: 10_000.0},
+                prices={10: 2_000.0, 20: 50_000.0, 9000: 1.0}),
+        buffer={20: 300.0},
+        buy_premium={20: 10_000_000.0},
+    )
+
+    plan = solve(layer, window)
+
+    comp = next(c for c in plan.chaining if c.product_type_id == 20)
+    # Real ISK at stake is at most the 400 units at market price (20 M);
+    # the premium-weighted buffer would be billions.
+    assert abs(comp.isk_saved_by_waiting) < 50_000.0 * 400
+    assert comp.isk_saved_by_waiting == pytest.approx(comp.buy_now_cost - comp.wait_cost)
 
 
 def test_stored_wait_gets_a_chaining_row_without_short_inputs():
@@ -827,7 +854,7 @@ def test_runtime_guard_sixty_products():
     assert plan.jobs_used >= 0
     assert plan.next_window is not None
     for comp in plan.chaining:
-        assert comp.isk_saved_by_waiting >= 0
+        assert math.isfinite(comp.isk_saved_by_waiting)
 
 
 # ------------------------------------------------------------------ Buy List reason

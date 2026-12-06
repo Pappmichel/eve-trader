@@ -78,7 +78,9 @@ function ChainingTable({ rows }: { rows: ReactionChainingRow[] }) {
       <Title order={6} c="dimmed" tt="uppercase">Chaining (buy now vs wait)</Title>
       <Text size="xs" c="dimmed">
         Default is buy. Waiting moves this window&apos;s demand to the next cycle so intermediates can feed it.
-        Changing a choice marks the cached plan stale — recompute to apply.
+        &quot;ISK saved by waiting&quot; is real ISK (reaction fees, formulas and purchases at market price) with the same
+        open buffer on both sides; negative means waiting costs more. Changing a choice marks the cached plan
+        stale — recompute to apply.
       </Text>
       <Table striped withTableBorder>
         <Table.Thead>
@@ -93,7 +95,7 @@ function ChainingTable({ rows }: { rows: ReactionChainingRow[] }) {
           {rows.map((row) => (
             <Table.Tr key={row.product_type_id}>
               <Table.Td>{productLabel(row.type_name, row.product_type_id)}</Table.Td>
-              <Table.Td>{isk(row.isk_saved_by_waiting)}</Table.Td>
+              <Table.Td c={row.isk_saved_by_waiting < 0 ? 'danger' : undefined}>{isk(row.isk_saved_by_waiting)}</Table.Td>
               <Table.Td>{qty(row.units_delayed)}</Table.Td>
               <Table.Td>
                 <SegmentedControl

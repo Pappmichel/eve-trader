@@ -193,7 +193,7 @@ class ProductionConfig:
     # Optional maximum days per slot for the slot-split recommendation. The
     # split always uses every free slot to finish as early as possible
     # (engine._allocate_slots_min_makespan); this only caps how many runs go
-    # on each slot (engine._runs_per_slot), so no slot runs longer - runs
+    # on each slot (engine._slot_split), so no slot runs longer - runs
     # that don't fit wait for the next round. None (the default) = no cap. Edited on the Asset-Optimized
     # Build List page, not the general Settings tab.
     asset_plan_slot_days_target: Optional[float] = None

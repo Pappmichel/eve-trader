@@ -3316,6 +3316,38 @@ def test_runs_per_slot_at_least_one_run_when_one_run_exceeds_the_target():
     assert engine._runs_per_slot(5, 5, 2 * 86400.0, 86400.0) == 1
 
 
+def _split_total(runs_per_slot: int, at_max: int, slots: int) -> int:
+    return at_max * runs_per_slot + (slots - at_max) * (runs_per_slot - 1)
+
+
+def test_slot_split_adds_up_to_exactly_the_ready_runs():
+    # 10 on 4 slots: ceil gives 3, but 4 x 3 = 12 would ask for 2 runs
+    # without inputs - two slots run 3, two run 2.
+    assert engine._slot_split(10, 4, 100.0, 0.0) == (3, 2)
+    assert engine._slot_split(20, 3, 100.0, 0.0) == (7, 2)
+    assert engine._slot_split(12, 4, 100.0, 0.0) == (3, 4)
+    assert engine._slot_split(7, 1, 100.0, 0.0) == (7, 1)
+    for ready in range(1, 60):
+        for slots in range(1, ready + 1):
+            per, at_max = engine._slot_split(ready, slots, 100.0, 0.0)
+            assert 1 <= at_max <= slots
+            assert _split_total(per, at_max, slots) == ready
+
+
+def test_slot_split_reaction_job_size_never_overshoots_ready():
+    # 2026-12-05 incident: 300 ready, solver job size 222 -> 2 slots. The
+    # old split queued 2 x 222 = 444 runs and the second job lacked inputs.
+    assert engine._slot_split(300, 2, 100.0, 0.0, max_runs=222) == (150, 2)
+    assert engine._slot_split(445, 3, 100.0, 0.0, max_runs=222) == (149, 1)
+    # Exactly full jobs stay at the job size.
+    assert engine._slot_split(444, 2, 100.0, 0.0, max_runs=222) == (222, 2)
+
+
+def test_slot_split_cap_fills_every_slot_and_the_rest_waits():
+    assert engine._slot_split(5758, 16, 1.404 * 3600, 13 * 86400) == (222, 16)
+    assert engine._slot_split(500, 2, 100.0, 0.0, max_runs=222) == (222, 2)
+
+
 def test_allocate_slots_min_makespan_empty_or_zero_pool():
     assert engine._allocate_slots_min_makespan([], available=10) == {}
     assert engine._allocate_slots_min_makespan([(1, 10.0, 5, 0.0, 0.0)], available=0) == {1: 0}

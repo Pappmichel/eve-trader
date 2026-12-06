@@ -734,6 +734,8 @@ class _RawSolve:
     ineq_marginals: Optional[np.ndarray] = None
     mip_time_limit: bool = False
     jobs1_raw: dict[str, float] = field(default_factory=dict)  # unrounded
+    # Owned stock kept past W2 that earns the carry credit (keep[m]).
+    keep: dict[int, float] = field(default_factory=dict)
 
 
 def _material_ids(layer: ReactionLayer, window: ReactionWindow) -> list[int]:
@@ -760,6 +762,7 @@ def _solve_mip(
     continuous: bool = False,
     hard_w1_slots: bool = False,
     fixed_penalties: Optional["_RawSolve"] = None,
+    fixed_shorts: Optional["_RawSolve"] = None,
 ) -> _RawSolve:
     """Build and solve the two-window MIP (or its LP relaxation).
 
@@ -768,6 +771,9 @@ def _solve_mip(
     (chaining probe). ``hard_w1_slots`` fixes the W1 slot slack at 0.
     ``fixed_penalties`` fixes short and slot slack at that solve's values and
     prices them at 0, so the MIP gap measures ISK only.
+    ``fixed_shorts`` fixes only short1/short2 at that solve's values (priced
+    at 0) and leaves slot slack free: the chaining probe compares both sides
+    with the same open buffer (_chaining_comparisons).
     """
     recipes = list(layer.recipes)
     n_r = len(recipes)
@@ -903,6 +909,13 @@ def _solve_mip(
             bounds[i_buy1 + mat_index[m]] = (lo, cap if hi is None else min(hi, cap))
     if hard_w1_slots:
         bounds[i_slack1] = (0.0, 0.0)
+    if fixed_shorts is not None:
+        for p in products:
+            for offset, found in ((i_short1, fixed_shorts.short1),
+                                  (i_short2, fixed_shorts.short2)):
+                qty = float(found.get(p, 0.0))
+                bounds[offset + prod_index[p]] = (qty, qty)
+                c[offset + prod_index[p]] = 0.0
     if fixed_penalties is not None:
         for p in products:
             for offset, found in ((i_short1, fixed_penalties.short1),
@@ -1164,6 +1177,7 @@ def _solve_mip(
         short1=_pos_map_prod(i_short1),
         short2=_pos_map_prod(i_short2),
         defer=_pos_map_prod(i_defer),
+        keep=_pos_map_mat(i_keep),
         slot_slack1=max(0.0, float(x[i_slack1])),
         slot_slack2=max(0.0, float(x[i_slack2])),
         objective=float(result.fun) if result.x is not None else 0.0,
@@ -1574,6 +1588,22 @@ def _w1_cost_of(
     return total
 
 
+def _real_cost(layer: ReactionLayer, window: ReactionWindow, raw: _RawSolve) -> float:
+    """Real ISK of a two-window solve: fees and purchases of both windows at
+    market price, formulas over their payback, minus the carry credit on
+    stock kept for the next cycle. No end-product premium, no short or slot
+    penalty (those steer the solver, they are not ISK)."""
+    carry = sum(
+        float(window.prices.get(m) or 0.0) * _CARRY_VALUE_SHARE * qty
+        for m, qty in raw.keep.items()
+    )
+    return (
+        _w1_cost_of(layer, window, raw.runs1, raw.new_formulas, raw.buy1)
+        + _w2_preview_cost_of(layer, window, raw.runs2, raw.buy2)
+        - carry
+    )
+
+
 def _w2_preview_cost_of(
     layer: ReactionLayer,
     window: ReactionWindow,
@@ -1730,9 +1760,17 @@ def _chaining_comparisons(
 ) -> tuple[ChainingComparison, ...]:
     """D10: compare buy-now vs wait on the same continuous LP basis.
 
-    ``buy_now_cost`` is ``base_lp.objective``; wait forces full defer.
-    ``isk_saved_by_waiting = max(0, buy_now - wait)`` — defer only relaxes
-    the model, so waiting cannot cost more on this basis.
+    Wait forces the product's full need into W2. Both sides are measured in
+    real ISK (``_real_cost``: fees, formulas, purchases at market price,
+    minus the carry credit), never the objective: the objective also prices
+    open buffer units and reaction-product buys at buy price plus the
+    end-product premium. Until 2026-12-06 the saving was the objective
+    difference; deferring the need let on-hand stock cover the open buffer,
+    so the premium-weighted buffer short vanished and Ferrogel showed 88 B
+    "saved" while waiting really cost about 3 B more. The wait probe keeps
+    the buy-now solve's shorts fixed (same open buffer on both sides).
+    ``isk_saved_by_waiting = buy_now - wait`` and may be negative (waiting
+    costs more).
     """
     by_key = {r.key: r for r in layer.recipes}
     bought_reaction = {
@@ -1808,7 +1846,7 @@ def _chaining_comparisons(
         if choice == "wait" and product_id in layer.product_ids:
             affected.setdefault(product_id, set())
 
-    buy_now_cost = float(base_lp.objective) if base_lp.success else plan.total_cost
+    buy_now_cost = _real_cost(layer, window, base_lp) if base_lp.success else plan.total_cost
     comparisons: list[ChainingComparison] = []
     for product_id, short_ids in sorted(affected.items()):
         wait_raw = _solve_mip(
@@ -1816,9 +1854,10 @@ def _chaining_comparisons(
             allow_defer={product_id},
             force_defer={product_id: float(hard.get(product_id, 0.0))},
             continuous=True,
+            fixed_shorts=base_lp if base_lp.success else None,
         )
-        wait_cost = float(wait_raw.objective) if wait_raw.success else buy_now_cost
-        saved = max(0.0, buy_now_cost - wait_cost)
+        wait_cost = _real_cost(layer, window, wait_raw) if wait_raw.success else buy_now_cost
+        saved = buy_now_cost - wait_cost
         units = float(hard.get(product_id, 0.0))
         preferred = window.chain_choice.get(product_id, "buy")
         if preferred not in ("buy", "wait"):
