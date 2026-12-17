@@ -16,7 +16,7 @@ packaging==26.3
 pluggy==1.7.0
 Pygments==2.21.0
 pytest==9.2.0
-pytest-xdist==3.8.0
+pytest-xdist==3.9.0
 # Linter run by CI (pyproject.toml [tool.ruff.lint]). Pinned: a new release
 # can add findings to the selected rules.
 ruff==0.17.5
