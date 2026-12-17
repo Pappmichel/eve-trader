@@ -50,7 +50,7 @@ opentelemetry-api==1.45.2
 pandas==2.3.3
 psycopg==3.3.9
 psycopg-binary==3.3.9
-psycopg-pool==3.3.3
+psycopg-pool==3.3.4
 pydantic==2.14.3
 pydantic_core==2.50.4
 pycparser==3.12
