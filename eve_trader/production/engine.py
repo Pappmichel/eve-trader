@@ -4328,6 +4328,8 @@ def _allocate_ready_runs(
     ledger: "_ReadinessLedger",
     build_location: Callable[[int], Optional[int]],
     tier: Callable[[int], int] = _readiness_tier,
+    extra_pool: Optional[dict[int, float]] = None,
+    pool_out: Optional[dict] = None,
 ) -> tuple[dict, dict]:
     """Hands physically on-hand stock to jobs as ready runs.
 
@@ -4350,7 +4352,17 @@ def _allocate_ready_runs(
     job's build location (location mode), so no unit is promised twice.
     Returns ({key: ready runs}, {key: blockers}); a blocker's `covered` is
     what was free for that job at its turn, so a material that was
-    available stays off the list even when the job took less of it."""
+    available stays off the list even when the job took less of it.
+
+    `extra_pool` ({type_id: units}, consumed in place) is stock that is not
+    in the hangar yet but will be before the runs start: capacity-mode
+    reactions pass the output of reaction jobs ending before the window
+    (reaction_capacity.WindowState.on_hand_from_jobs, user decision
+    2026-12-18). A job takes hangar stock first and the pool only for the
+    rest. The returned ready runs stay "startable now" (hangar only);
+    `pool_out[key]` = (runs that become ready once the pool arrives,
+    [AssetPlanBlocker of materials the pool covers, `from_jobs` set]).
+    A blocker's `from_jobs` is the part of its shortfall the pool covers."""
     def _priority(request: tuple) -> tuple:
         key, type_id, runs, _claims = request
         coverage = coverage_by_id.get(type_id)
@@ -4365,28 +4377,51 @@ def _allocate_ready_runs(
                 needs[material_id] = needs.get(material_id, 0.0) + qty
         location_id = build_location(type_id)
         reachable: dict[int, float] = {}
+        from_pool: dict[int, float] = {}
         fraction = 1.0
+        fraction_total = 1.0
         for material_id, qty in needs.items():
             reachable[material_id] = min(qty, ledger.available(material_id, location_id))
             fraction = min(fraction, reachable[material_id] / qty)
+            if extra_pool is not None:
+                from_pool[material_id] = min(
+                    qty - reachable[material_id], max(0.0, extra_pool.get(material_id, 0.0)))
+                fraction_total = min(
+                    fraction_total, (reachable[material_id] + from_pool[material_id]) / qty)
         ready = math.floor(runs * fraction + 1e-9) if runs > 0 else 0
+        ready_total = ready
+        if extra_pool is not None and runs > 0:
+            ready_total = max(ready, math.floor(runs * fraction_total + 1e-9))
         ready_by_key[key] = ready
+        pool_covered: list[AssetPlanBlocker] = []
         for material_id, qty in needs.items():
-            take = min(reachable[material_id], math.ceil(qty * ready / runs - 1e-9)) if runs > 0 else 0.0
+            want = math.ceil(qty * ready_total / runs - 1e-9) if runs > 0 else 0.0
+            take = min(reachable[material_id], want)
             ledger.claim(material_id, location_id, take)
+            if extra_pool is not None:
+                pool_take = min(from_pool[material_id], max(0.0, want - take))
+                if pool_take > 0:
+                    extra_pool[material_id] = extra_pool.get(material_id, 0.0) - pool_take
         blockers: list[AssetPlanBlocker] = []
         for material_id, qty in needs.items():
             covered = reachable[material_id]
             if covered + 1e-9 >= qty:
                 continue
             sde_material = storage.get_sde_type(material_id)
-            blockers.append(AssetPlanBlocker(
+            row = AssetPlanBlocker(
                 type_id=material_id,
                 type_name=sde_material[2] if sde_material else str(material_id),
                 needed=qty, covered=covered,
                 elsewhere=ledger.elsewhere(material_id, location_id, qty - covered),
-            ))
+                from_jobs=from_pool.get(material_id, 0.0),
+            )
+            if covered + row.from_jobs + 1e-9 >= qty:
+                pool_covered.append(row)
+            else:
+                blockers.append(row)
         blockers_by_key[key] = blockers
+        if pool_out is not None:
+            pool_out[key] = (ready_total - ready, pool_covered)
     return ready_by_key, blockers_by_key
 
 
@@ -4596,6 +4631,22 @@ def _slot_split(runs_ready_now: int, slots: int, seconds_per_run: float,
     return even, runs_ready_now - (even - 1) * slots
 
 
+def _solver_job_size(runs: int, jobs: int, fit: int) -> tuple[int, int]:
+    """(jobs, runs per job) of one solved reaction recipe for the slot split.
+
+    Runs per job is the solver's largest job, ceil(runs / jobs), capped at
+    the runs that fit into one cycle. The solver reports the average
+    (runs_per_job), and rounding it down made ceil(ready / runs_per_job) ask
+    for one slot more than the solver has jobs (live 2026-12-18: Silicon
+    Diborite 3881 runs in 9 jobs, average 431.2 -> 431 -> 10 slots)."""
+    jobs = max(1, int(jobs))
+    runs_per_job = max(1, int(math.ceil(runs / jobs - 1e-7)))
+    if fit > 0 and runs_per_job > fit:
+        runs_per_job = int(fit)
+        jobs = int(math.ceil(runs / runs_per_job - 1e-7))
+    return jobs, runs_per_job
+
+
 def _runs_per_slot(runs_ready_now: int, slots: int, seconds_per_run: float,
                    target_seconds: float) -> int:
     """Largest run count on any of the job's slots - see _slot_split."""
@@ -4615,12 +4666,15 @@ def _merge_asset_plan_blockers(
             combined[blocker.type_id] = AssetPlanBlocker(
                 type_id=blocker.type_id, type_name=blocker.type_name,
                 needed=blocker.needed, covered=blocker.covered, elsewhere=blocker.elsewhere,
+                from_jobs=blocker.from_jobs,
             )
         else:
             prev.needed += blocker.needed
             prev.covered += blocker.covered
             prev.elsewhere = min(prev.elsewhere + blocker.elsewhere, max(0.0, prev.needed - prev.covered))
-    return sorted(combined.values(), key=lambda b: (-(b.needed - b.covered), b.type_name))
+            prev.from_jobs = min(prev.from_jobs + blocker.from_jobs, max(0.0, prev.needed - prev.covered))
+    return sorted(combined.values(),
+                  key=lambda b: (-(b.needed - b.covered - b.from_jobs), b.type_name))
 
 
 def _split_order_claims_on_hand(claim_rows: list[dict], manual_stock: dict[int, float],
@@ -5438,7 +5492,9 @@ def plan_asset_optimized(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
         }
         byproduct_stock = _alchemy_byproduct_stock(provisional_runs, cost_indices)
 
-    reaction_ready: dict[int, tuple[int, list[AssetPlanBlocker]]] = {}
+    # index -> (ready now, blockers, runs ready once running jobs deliver,
+    # materials they deliver).
+    reaction_ready: dict[int, tuple[int, list[AssetPlanBlocker], int, list[AssetPlanBlocker]]] = {}
     ready_first = None
     if capacity_on:
         by_key = {r.key: r for r in layer.recipes}
@@ -5489,10 +5545,22 @@ def plan_asset_optimized(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
                  [(mid, float(per_run) * runs) for mid, per_run in recipe.inputs.items()])
                 for index, (recipe, runs) in reaction_jobs.items()
             ]
+            # Output of reaction jobs ending before the window (user decision
+            # 2026-12-18): the solver counts it as on hand at the window
+            # start (WindowState.on_hand_from_jobs), so runs it feeds get a
+            # slot too, marked as waiting for delivery. Not yet in the
+            # hangar (delivered output is already in _stock_on_hand through
+            # the asset-lag correction), so nothing is counted twice. Drawn
+            # location-less: a reaction job's output lands where it runs,
+            # normally the Reactions structure.
+            window_pool = {int(k): float(v) for k, v in state.on_hand_from_jobs.items() if v > 0}
+            pool_ready: dict = {}
             ready, blockers = _allocate_ready_runs(
-                requests, coverage, ledger, lambda _type_id: reaction_location, tier=lambda _type_id: 0)
+                requests, coverage, ledger, lambda _type_id: reaction_location, tier=lambda _type_id: 0,
+                extra_pool=window_pool, pool_out=pool_ready)
             for index in reaction_jobs:
-                reaction_ready[index] = (ready[index], blockers[index])
+                at_window, awaiting = pool_ready.get(index, (0, []))
+                reaction_ready[index] = (ready[index], blockers[index], at_window, awaiting)
 
     jobs, order_top_level, final_coverage, plan_stock_used, plan_ready_ledger = _plan_passes(
         byproduct_stock, ready_first)
@@ -5503,6 +5571,34 @@ def plan_asset_optimized(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
         # are blockers).
         input_seed = reaction_capacity.input_demand_from_plan(layer, rplan)
         ready_claimed = plan_ready_ledger
+        # job_key -> [solver jobs, largest runs per job] over the recipes
+        # queued as that product; solver jobs is None for a row the walk
+        # created first (its runs have no solver job count).
+        slot_limits: dict[int, list] = {}
+
+        def _set_reaction_split(job: AssetPlanJob, seconds_per_run: float) -> None:
+            # Slots from the solver's job size, runs spread so the split adds
+            # up to exactly the ready runs (_slot_split). Never more slots
+            # than the solver has jobs: runs_per_job is the solver's largest
+            # job (ceil of runs / jobs), not its rounded-down average, which
+            # asked for one slot too many (live 2026-12-18: Silicon Diborite
+            # 10 slots for 9 jobs).
+            max_jobs, runs_per_job = slot_limits[job.type_id]
+            ready_runs = job.runs_ready_now + (job.runs_ready_at_window or 0)
+            slots = 0
+            if ready_runs > 0 and runs_per_job > 0:
+                slots = int(math.ceil(ready_runs / runs_per_job))
+                if max_jobs is not None:
+                    slots = min(slots, max_jobs)
+            job.recommended_slots = slots
+            if not slots:
+                job.runs_per_slot = None
+                job.slots_at_runs_per_slot = None
+                job.days_to_complete_at_recommended_slots = None
+                return
+            job.runs_per_slot, job.slots_at_runs_per_slot = _slot_split(
+                ready_runs, slots, seconds_per_run, 0.0, max_runs=runs_per_job)
+            job.days_to_complete_at_recommended_slots = job.runs_per_slot * seconds_per_run / 86400
 
         for index, (recipe, runs) in reaction_jobs.items():
             alloc = rplan.recipes[index]
@@ -5513,32 +5609,23 @@ def plan_asset_optimized(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
             material_mult, time_mult, _ = _activity_mods(
                 "Reaction", job_key, cfg, cost_indices, recipe.blueprint_type_id)
             job_time = base_time * time_mult * runs
-            ready, blockers = reaction_ready[index]
+            ready, blockers, at_window, awaiting = reaction_ready[index]
             blockers = _merge_asset_plan_blockers([], blockers)
+            awaiting = _merge_asset_plan_blockers([], awaiting)
             out_qty = float(recipe.outputs.get(recipe.product_type_id, 0.0)) or 1.0
-            runs_per_job = max(1, int(round(alloc.runs_per_job))) if alloc.runs_per_job > 0 else 1
-            # Recommend only as many jobs as can start now; formulas_needed
-            # stays the full solved job count (owned originals for the plan).
-            def _ready_slots(ready_runs: int) -> int:
-                if ready_runs <= 0 or runs_per_job <= 0:
-                    return 0
-                return int(math.ceil(ready_runs / runs_per_job))
-
-            def _set_reaction_split(job: AssetPlanJob, seconds_per_run: float) -> None:
-                # Slots from the solver's job size, runs spread so the
-                # split adds up to exactly the ready runs (_slot_split).
-                job.recommended_slots = _ready_slots(job.runs_ready_now)
-                if not job.recommended_slots:
-                    job.runs_per_slot = None
-                    job.slots_at_runs_per_slot = None
-                    job.days_to_complete_at_recommended_slots = None
-                    return
-                job.runs_per_slot, job.slots_at_runs_per_slot = _slot_split(
-                    job.runs_ready_now, job.recommended_slots, seconds_per_run, 0.0,
-                    max_runs=runs_per_job)
-                job.days_to_complete_at_recommended_slots = job.runs_per_slot * seconds_per_run / 86400
+            # Recommend only as many jobs as can start at the window;
+            # formulas_needed stays the full solved job count.
+            solver_jobs, runs_per_job = _solver_job_size(runs, alloc.jobs, recipe.fit)
 
             existing = jobs.get(job_key)
+            limits = slot_limits.get(job_key)
+            if limits is None:
+                # A row the walk created first has runs without a solver job count.
+                slot_limits[job_key] = [solver_jobs if existing is None else None, runs_per_job]
+            else:
+                if limits[0] is not None:
+                    limits[0] += solver_jobs
+                limits[1] = max(limits[1], runs_per_job)
             if existing is None:
                 jobs[job_key] = AssetPlanJob(
                     type_id=job_key, type_name=name,
@@ -5555,6 +5642,8 @@ def plan_asset_optimized(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
                     formulas_owned=recipe.owned_formulas,
                     formulas_needed=alloc.jobs,
                     material_mult=material_mult,
+                    runs_ready_at_window=at_window,
+                    awaiting_delivery=awaiting,
                 )
                 _set_reaction_split(jobs[job_key], base_time * time_mult)
                 (jobs[job_key].home_sell_price,
@@ -5564,6 +5653,8 @@ def plan_asset_optimized(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
                 existing.job_runs += runs
                 existing.quantity += runs * out_qty
                 existing.runs_ready_now += ready
+                existing.runs_ready_at_window = (existing.runs_ready_at_window or 0) + at_window
+                existing.awaiting_delivery = _merge_asset_plan_blockers(existing.awaiting_delivery, awaiting)
                 existing.job_time_seconds += job_time
                 existing.blockers = _merge_asset_plan_blockers(existing.blockers, blockers)
                 existing.formulas_owned = recipe.owned_formulas

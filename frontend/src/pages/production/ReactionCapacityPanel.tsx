@@ -177,7 +177,8 @@ export function BufferTable({ rows }: { rows: ReactionBufferRow[] | undefined })
       <Collapse expanded={open}>
         <Text size="xs" c="dimmed" mb="xs">
           The overbuild buffer on reaction products is reacted only with spare slots and is never bought.
-          An open buffer stays open until a later window has room for it.
+          An open buffer stays open until a later window has room for it; spare slots this window may react
+          intermediates that the next window turns into buffer ("Open after next window").
         </Text>
         <Table striped withTableBorder>
           <Table.Thead>
@@ -186,6 +187,7 @@ export function BufferTable({ rows }: { rows: ReactionBufferRow[] | undefined })
               <Table.Th>Buffer</Table.Th>
               <Table.Th>Filled this window</Table.Th>
               <Table.Th>Open</Table.Th>
+              <Table.Th>Open after next window</Table.Th>
             </Table.Tr>
           </Table.Thead>
           <Table.Tbody>
@@ -195,6 +197,7 @@ export function BufferTable({ rows }: { rows: ReactionBufferRow[] | undefined })
                 <Table.Td>{qty(r.target)}</Table.Td>
                 <Table.Td>{qty(r.filled)}</Table.Td>
                 <Table.Td>{r.open > 0.5 ? qty(r.open) : '–'}</Table.Td>
+                <Table.Td>{(r.open_after_w2 ?? r.open) > 0.5 ? qty(r.open_after_w2 ?? r.open) : '–'}</Table.Td>
               </Table.Tr>
             ))}
           </Table.Tbody>

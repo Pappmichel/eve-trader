@@ -397,6 +397,9 @@ class AssetPlanBlocker(_Base):
     # Location mode only: units of the shortfall lying free at other
     # locations (move them instead of buying/building).
     elsewhere: float = 0.0
+    # Capacity-mode reactions: shortfall units that running reaction jobs
+    # deliver before the window starts.
+    from_jobs: float = 0.0
 
 
 class AssetPlanJob(_Base):
@@ -419,6 +422,8 @@ class AssetPlanJob(_Base):
     recommended_slots: Optional[int] = None
     runs_per_slot: Optional[int] = None
     slots_at_runs_per_slot: Optional[int] = None
+    runs_ready_at_window: Optional[int] = None
+    awaiting_delivery: list[AssetPlanBlocker] = []
     days_to_complete_at_recommended_slots: Optional[float] = None
     recipe_source: Optional[str] = None
     blockers: list[AssetPlanBlocker] = []

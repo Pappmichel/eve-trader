@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import type { AssetPlanJob } from '../../api/types'
-import { blockedRunsTitle } from './assetPlanBlockers'
+import { awaitingDeliveryTitle, blockedRunsTitle } from './assetPlanBlockers'
 import { slotSplit, slotSplitRunsText } from './assetPlanSlotSplit'
 
 function job(partial: Partial<AssetPlanJob>): AssetPlanJob {
@@ -82,5 +82,32 @@ describe('slotSplit', () => {
   it('treats a plan without slots_at_runs_per_slot as all slots full', () => {
     const split = slotSplit(job({ runs_ready_now: 10, runs_per_slot: 3 }), 4)
     expect(split).toEqual({ groups: [[4, 3]], waiting: 0 })
+  })
+})
+
+describe('runs ready at the reaction window', () => {
+  const fmt = (n: number) => String(n)
+
+  it('splits runs ready now plus runs ready once running jobs deliver', () => {
+    const split = slotSplit(job({ runs_ready_now: 100, runs_ready_at_window: 201, runs_per_slot: 151, slots_at_runs_per_slot: 1 }), 2)
+    expect(split).toEqual({ groups: [[1, 151], [1, 150]], waiting: 0 })
+    expect(slotSplitRunsText(split.groups, fmt)).toBe('1 × 151 + 1 × 150')
+  })
+
+  it('names the materials running jobs deliver', () => {
+    const text = awaitingDeliveryTitle(job({
+      runs_ready_at_window: 7,
+      awaiting_delivery: [{ type_id: 2, type_name: 'Titanium Chromide', needed: 1000, covered: 300, from_jobs: 700 }],
+    }))
+    expect(text).toContain('7 runs can start at the reaction window')
+    expect(text).toContain('Titanium Chromide: 700 from running jobs (300 of 1,000 on hand)')
+  })
+
+  it('does not count delivered units as missing', () => {
+    const text = blockedRunsTitle(job({
+      job_runs: 10, runs_ready_now: 0,
+      blockers: [{ type_id: 2, type_name: 'Titanium Chromide', needed: 1000, covered: 0, from_jobs: 400 }],
+    }))
+    expect(text).toBe('Titanium Chromide: 600 missing - 400 from running reaction jobs')
   })
 })
