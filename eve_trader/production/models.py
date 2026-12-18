@@ -280,6 +280,11 @@ class AssetPlanBlocker:
     # Location mode (ProductionConfig.asset_plan_ready_at_build_location):
     # how much of needed - covered lies free at other locations.
     elsewhere: float = 0.0
+    # Capacity-mode reactions: units of needed - covered that reaction jobs
+    # ending before the window deliver (engine._allocate_ready_runs
+    # extra_pool). A material they fully cover is not a blocker; it is
+    # listed in AssetPlanJob.awaiting_delivery instead.
+    from_jobs: float = 0.0
 
 
 @dataclass
@@ -368,6 +373,16 @@ class AssetPlanJob:
     # they never ask for more runs than runs_ready_now (2026-12-05: a plain
     # slots x runs_per_slot did, and the last job lacked inputs).
     slots_at_runs_per_slot: Optional[int] = None
+    # Capacity-mode reactions only (user decision 2026-12-18): runs on top of
+    # runs_ready_now whose inputs reaction jobs ending before the window
+    # deliver (reaction_capacity.WindowState.on_hand_from_jobs). The solver
+    # counts that output as on hand at the window start, so the slot split
+    # (recommended_slots, runs_per_slot) covers runs_ready_now +
+    # runs_ready_at_window. None outside capacity mode.
+    runs_ready_at_window: Optional[int] = None
+    # The materials those runs wait for (needed, covered = hangar now,
+    # from_jobs = from the running jobs).
+    awaiting_delivery: list[AssetPlanBlocker] = field(default_factory=list)
     # Calendar days one slot of the recommended split runs
     # (runs_per_slot x time per run / 86400) - never above the days target
     # unless a single run is longer than it. Always

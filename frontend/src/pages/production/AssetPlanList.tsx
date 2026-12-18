@@ -12,7 +12,7 @@ import { PriceDataAlert } from './PriceDataAlert'
 import ReactionCapacityPanel from './ReactionCapacityPanel'
 import { useAction } from '../../hooks/useAction'
 import { duration, isk, pct, qty } from '../../format'
-import { blockedRunsTitle } from './assetPlanBlockers'
+import { awaitingDeliveryTitle, blockedRunsTitle } from './assetPlanBlockers'
 import { slotSplit, slotSplitRunsText } from './assetPlanSlotSplit'
 import { SellSideDetail } from './SellSideDetail'
 
@@ -24,7 +24,11 @@ type OrderFilter = 'all' | 'orders' | 'stock'
 // A job row plus the run counts the Job Runs / Ready Now / Blocked columns show
 // for the selected order filter. The job's own totals stay untouched because
 // "Split Into" is per full job (one blueprint, one in-game job).
-type PlanRow = AssetPlanJob & { shown_runs: number; shown_ready: number; shown_coverage: number | null }
+// shown_window: runs that start at the reaction window once running reaction
+// jobs deliver their inputs (capacity mode); not blocked, not ready now.
+type PlanRow = AssetPlanJob & {
+  shown_runs: number; shown_ready: number; shown_window: number; shown_coverage: number | null
+}
 
 const ROW_DETAIL = { extra: (row: PlanRow) => <SellSideDetail row={row} /> }
 
@@ -39,7 +43,7 @@ function viewRow(j: AssetPlanJob, filter: OrderFilter, orderCoverage: Map<number
   const orderReady = j.special_order_ready_runs ?? 0
   if (filter === 'orders') {
     return {
-      ...j, shown_runs: orderRuns(j), shown_ready: orderReady,
+      ...j, shown_runs: orderRuns(j), shown_ready: orderReady, shown_window: 0,
       shown_coverage: orderCoverage.get(j.type_id) ?? j.stock_coverage ?? null,
     }
   }
@@ -48,10 +52,14 @@ function viewRow(j: AssetPlanJob, filter: OrderFilter, orderCoverage: Map<number
       ...j,
       shown_runs: Math.max(0, j.job_runs - orderRuns(j)),
       shown_ready: Math.max(0, j.runs_ready_now - orderReady),
+      shown_window: j.runs_ready_at_window ?? 0,
       shown_coverage: j.stock_coverage ?? null,
     }
   }
-  return { ...j, shown_runs: j.job_runs, shown_ready: j.runs_ready_now, shown_coverage: j.stock_coverage ?? null }
+  return {
+    ...j, shown_runs: j.job_runs, shown_ready: j.runs_ready_now, shown_window: j.runs_ready_at_window ?? 0,
+    shown_coverage: j.stock_coverage ?? null,
+  }
 }
 
 function orderLabels(j: AssetPlanJob): string[] {
@@ -170,12 +178,26 @@ export default function AssetPlanList() {
     { header: 'Tech Level', accessorKey: 'tech_level', size: 120, cell: (i) => i.getValue() ?? '–' },
     { header: `Job Runs (${runsSuffix})`, accessorKey: 'shown_runs', size: 160, cell: (i) => qty(i.getValue()) },
     {
-      header: 'Ready Now', accessorKey: 'shown_ready', size: 120,
-      cell: (i) => <Text c={i.getValue() > 0 ? 'accent' : 'dimmed'} fw={i.getValue() > 0 ? 600 : 400}>{qty(i.getValue())}</Text>,
+      header: 'Ready Now', accessorKey: 'shown_ready', size: 150,
+      cell: (i) => {
+        const row = i.row.original
+        const ready = i.getValue() as number
+        return (
+          <Group gap={6} wrap="nowrap">
+            <Text c={ready > 0 ? 'accent' : 'dimmed'} fw={ready > 0 ? 600 : 400}>{qty(ready)}</Text>
+            {row.shown_window > 0 && (
+              <Tooltip label={awaitingDeliveryTitle(row)} multiline w={360} style={{ whiteSpace: 'pre-line' }}>
+                <Badge variant="light" color="blue" size="sm">+{qty(row.shown_window)} after delivery</Badge>
+              </Tooltip>
+            )}
+          </Group>
+        )
+      },
     },
     {
-      header: 'Blocked', id: 'blocked', size: 110, accessorFn: (r) => r.shown_runs - r.shown_ready,
-      meta: { cellTitle: (row) => blockedRunsTitle(row, row.shown_runs - row.shown_ready) },
+      header: 'Blocked', id: 'blocked', size: 110,
+      accessorFn: (r) => Math.max(0, r.shown_runs - r.shown_ready - r.shown_window),
+      meta: { cellTitle: (row) => blockedRunsTitle(row, row.shown_runs - row.shown_ready - row.shown_window) },
       cell: (i) => (i.getValue() as number) > 0
         ? <Text c="warn">{qty(i.getValue() as number)}</Text>
         : qty(0),
