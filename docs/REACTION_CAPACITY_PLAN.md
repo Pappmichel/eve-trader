@@ -13,7 +13,8 @@ carry value (D15, `docs/REACTION_SLOT_PROFIT_PLAN.md` section 8).
 W2 demand now comes from own sales instead of the backlog (D16); targets without
 own sales use contract deliveries or the market estimate (D17). Since
 2026-11-02 the overbuild buffer on reaction products is reacted with spare
-slots only and never bought (D9 revised).
+slots only and never bought (D9 revised); since 2026-12-18 it is valued in W2
+too, so idle W1 slots react intermediates for W2 buffer composites.
 `reaction_capacity_enabled` is already on for the Default tenant; phase 5
 (comparison numbers for the user) is still open.
 
@@ -212,7 +213,7 @@ Same layer and scenarios as 1.5.
 | D6 | Manual Build/Buy overrides | Respected: a manual Buy is never built; a manual Build is always built, even if that exceeds the capacity (shown as a warning). |
 | D7 | Switch | `reaction_capacity_enabled`, default off. Off = exactly today's behaviour. |
 | D8 | Components | Shown, not constrained (564 of about 2,500 slot-days today). The plan reports component slot-days per cycle so a constraint can be added later. |
-| D9 | Overbuild buffer (`component_overbuild`) | **Revised 2026-11-02:** the buffer on reaction products is reacted only with slots the need leaves free and is never bought. Need (components to build, including their own buffer) is still bought when slots are short. Raw inputs for buffer jobs may be bought. Why: on production the whole 27.2 B of reaction-product purchases was buffer (e.g. 31.7 M Sylramic Fibers, of which 33.3 M demand was buffer); the need alone used 117 of 198 slots and bought nothing. *Original rule (2026-10-27): the buffer counts as real demand and is bought when it does not fit.* |
+| D9 | Overbuild buffer (`component_overbuild`) | **Revised 2026-11-02:** the buffer on reaction products is reacted only with slots the need leaves free and is never bought. Need (components to build, including their own buffer) is still bought when slots are short. Raw inputs for buffer jobs may be bought. **Extended 2026-12-18:** the buffer is valued in W1 and, at half the weight (`_BUFFER_W2_VALUE_SHARE`), at the end of W2, so idle W1 slots react intermediates that W2 turns into buffer composites; reaction products are still never bought for it, in W1 or W2 (W2 purchases are capped at the first solve's as well). Why the extension: on production (2026-12-18) composite buffers (Crystalline Carbonide, Fernite Carbide, Sylramic Fibers, Titanium Carbide, tens of millions of units open) could not be fed in W1, so 30 of 198 slots stayed idle with a slot shadow price of 0. Why the revision: on production the whole 27.2 B of reaction-product purchases was buffer (e.g. 31.7 M Sylramic Fibers, of which 33.3 M demand was buffer); the need alone used 117 of 198 slots and bought nothing. *Original rule (2026-10-27): the buffer counts as real demand and is bought when it does not fit.* |
 | D10 | Chaining (gap 7) | Shown per case: for every product whose demand this window needs bought reaction inputs (or the product itself), the planner shows "buy now" against "wait": the demand moves to the next window and is made there from this window's intermediates. Shown: ISK saved by waiting and the units delayed by one cycle. The user picks per product. **Default is buy (D1)**; revised 2026-10-27, because waiting has no cost of its own and "the cheaper option" would always wait. |
 | D11 | Formulas (gap 5) | Owned originals limit jobs per recipe. The optimizer may also buy formulas at their buy price when that pays back within `reaction_formula_payback_cycles` cycles (setting, default 1). Bought formulas appear on the Buy List. Formulas needed only by W2 jobs are **bought now** together with W1's (confirmed 2026-10-27). |
 | D12 | Window date (gap 8) | New settings `reaction_window_next` (date and time of the next window) and `reaction_window_interval_days` (default 14). Slots whose reaction jobs end after the window start are not free; output of jobs ending before it counts as on hand. Without a date set, all slots count as free. |
@@ -303,10 +304,25 @@ the demand without buffer, which fixes the W1 purchases of reaction products;
 then on need plus buffer with those purchases as upper bounds. In the second
 solve a W1 short of up to the buffer costs the product's buy price (the value
 the unit would have had) instead of the penalty, so spare slots go to the
-buffer worth most per slot; the W2 coverage row lets an open buffer unit stay
-open, defer applies to need only, W2's backlog base excludes the buffer, and
+buffer worth most per slot. Since 2026-12-18 a second block `bshort2[p]` (0 to
+the buffer, `bshort2 <= short1`) is the part still open at the end of W2; it
+replaces `short1` in the W2 coverage row, so W2 jobs may fill what W1 left open
+but never use up buffer W1 filled (W2 demand is covered as before). It costs
+`k = 0.5` of the unit value on top: a unit W1 fills is worth `(1 + k)`, one only
+W2 fills `k`, so W1 filling always wins and W1 intermediates for W2 composites
+beat idle slots. k is below 1 because W2 is a preview re-planned next cycle,
+and far above the raw-input and fee share of a reaction product's value. W2
+purchases of reaction products are capped at the first solve's like W1's, so a
+W2 fill never buys one. The second solve first fixes need shorts at 0 (the
+first solve covered the need within the same caps; free penalised shorts let
+HiGHS' heuristics run into the time limit) and uses `mip_rel_gap` 5e-4 (the
+open-buffer value dominates its objective). The chaining probe fixes `bshort2`
+like the other shorts, and products with buffer demand only get no chaining
+row. Defer applies to need only, W2's backlog base excludes the buffer, and
 post-processing buys only what the need requires. The plan reports
-`buffer_target` / `buffer_open` per product (Build List "Buffer" table).
+`buffer_target` / `buffer_open` / `buffer_open_after_w2` per product (Build
+List "Buffer" table, column "Open after next window"). W1 output the W2
+preview consumes counts as input, not as filled buffer.
 Production run 2026-11-02: 198/198 jobs, 0 B reaction products bought (was
 27.2 B), 44 B of 82 B buffer value filled by own jobs, 0.35 B extra Mercury.
 

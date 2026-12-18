@@ -1346,7 +1346,7 @@ def test_buffer_solve_falls_back_to_slack_when_the_hard_cap_is_infeasible(monkey
     def fake(layer, window, **kwargs):
         calls.append(kwargs)
         result = real(layer, window, **kwargs)
-        if len(calls) == 1:
+        if len(calls) <= 2:
             return replace(result, success=False, mip_time_limit=False, message="infeasible")
         return result
 
@@ -1355,6 +1355,9 @@ def test_buffer_solve_falls_back_to_slack_when_the_hard_cap_is_infeasible(monkey
 
     plan = rc._solve_core(ReactionLayer(recipes=[recipe]), _buffer_window())
 
-    assert calls[0].get("hard_w1_slots") is True
-    assert not calls[1].get("hard_w1_slots")
+    # Hard cap with need shorts fixed at 0, then hard cap with penalised
+    # shorts, then the slack model.
+    assert calls[0].get("hard_w1_slots") is True and calls[0].get("no_hard_shorts") is True
+    assert calls[1].get("hard_w1_slots") is True and not calls[1].get("no_hard_shorts")
+    assert not calls[2].get("hard_w1_slots")
     assert plan.jobs_used <= 2
