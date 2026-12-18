@@ -724,6 +724,9 @@ export interface AssetPlanBlocker {
   covered: number
   // Location mode only: units of the shortfall lying free at other locations.
   elsewhere?: number
+  // Capacity-mode reactions: shortfall units running reaction jobs deliver
+  // before the window starts.
+  from_jobs?: number
 }
 
 export interface AssetPlanJob {
@@ -746,6 +749,9 @@ export interface AssetPlanJob {
   recommended_slots: number | null
   runs_per_slot: number | null
   slots_at_runs_per_slot?: number | null
+  /** Capacity-mode reactions: extra runs ready once running reaction jobs deliver (before the window). */
+  runs_ready_at_window?: number | null
+  awaiting_delivery?: AssetPlanBlocker[]
   days_to_complete_at_recommended_slots: number | null
   recipe_source: string | null
   blockers: AssetPlanBlocker[]

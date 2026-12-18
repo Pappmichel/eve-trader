@@ -125,6 +125,21 @@ type's total so a unit is never promised twice). A category without a
 structure counts every location. Sizing does not change. Blockers report
 `elsewhere`: the shortfall that lies free at other locations.
 
+**Reaction readiness at the window start (decided with the user
+2026-12-18).** In capacity mode the solver counts the output of reaction jobs
+ending before the window (`WindowState.on_hand_from_jobs`) as on hand at the
+window start; the asset plan's "Ready Now" only saw the hangar, so composite
+reactions fed by today's intermediates got no slot (live: 122 of 168 solver
+jobs recommended). Reaction readiness now takes the hangar first and that job
+output second (`_allocate_ready_runs(extra_pool=...)`, a unit is never
+promised twice). `runs_ready_now` stays "startable now"; the extra runs are
+`runs_ready_at_window`, the materials `awaiting_delivery` (blocker shape with
+`from_jobs`), shown as an "after delivery" badge, and the slot split covers
+both. The pool is location-less (a reaction job's output lands where it runs)
+and only reactions draw on it; manufacturing readiness still means now.
+Reaction slots per recipe never exceed the solver's jobs
+(`_solver_job_size`: the largest job, not the rounded-down average).
+
 **Excluded systems (Production Settings, confirmed with the user
 2026-11-04).** `ProductionConfig.excluded_system_ids` lists solar systems
 Production ignores completely. `engine.production_excluded_location_ids`

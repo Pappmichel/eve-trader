@@ -779,3 +779,100 @@ def test_asset_plan_reaction_coverage_is_capped_at_full(monkeypatch, reaction_bo
 
     assert all(j.stock_coverage is None or 0.0 <= j.stock_coverage <= 1.0
                for j in asset["jobs"] if j.activity == "Reaction")
+
+
+def test_solver_job_size_never_asks_for_more_slots_than_jobs():
+    # Live 2026-12-18: 3881 runs in 9 jobs; the rounded-down average (431)
+    # gave ceil(3881 / 431) = 10 slots.
+    jobs, per_job = engine._solver_job_size(3881, 9, 461)
+    assert (jobs, per_job) == (9, 432)
+    assert math.ceil(3881 / per_job) == 9
+    # A job size above what fits into one cycle is capped at the fit.
+    assert engine._solver_job_size(1000, 2, 461) == (3, 461)
+    assert engine._solver_job_size(13, 1, 461) == (1, 13)
+
+
+class _FakeLedger:
+    def __init__(self, stock):
+        self.stock = dict(stock)
+
+    def available(self, type_id, location_id):
+        return max(0.0, self.stock.get(type_id, 0.0))
+
+    def claim(self, type_id, location_id, qty):
+        self.stock[type_id] = self.stock.get(type_id, 0.0) - qty
+
+    def elsewhere(self, type_id, location_id, shortfall):
+        return 0.0
+
+
+def test_allocate_ready_runs_uses_the_window_pool_after_the_hangar(monkeypatch):
+    monkeypatch.setattr(storage, "get_sde_type",
+                        lambda type_id: (type_id, 1, _NAMES.get(type_id, str(type_id)), 1.0, 1, 1, 0, None))
+    # Two jobs each want 10 runs x 100 Moon; 300 in the hangar, 1200 arriving
+    # from running jobs before the window. Fuel is fully in the hangar.
+    ledger = _FakeLedger({30: 300.0, 20: 1000.0})
+    pool = {30: 1200.0}
+    out: dict = {}
+    requests = [
+        ("a", 10, 10, [(30, 1000.0), (20, 50.0)]),
+        ("b", 11, 10, [(30, 1000.0), (20, 50.0)]),
+    ]
+    ready, blockers = engine._allocate_ready_runs(
+        requests, {10: 0.0, 11: 0.5}, ledger, lambda _t: None, tier=lambda _t: 0,
+        extra_pool=pool, pool_out=out)
+
+    # "a" goes first: 3 runs from the hangar now, 7 more once the jobs deliver.
+    assert ready["a"] == 3 and out["a"][0] == 7
+    assert blockers["a"] == []
+    assert [(b.type_id, b.covered, b.from_jobs) for b in out["a"][1]] == [(30, 300.0, 700.0)]
+    # "b": nothing left in the hangar, 500 left in the pool -> 5 runs at the window.
+    assert ready["b"] == 0 and out["b"][0] == 5
+    assert [(b.type_id, b.covered, b.from_jobs) for b in blockers["b"]] == [(30, 0.0, 500.0)]
+    assert pool[30] == pytest.approx(0.0)
+
+
+def test_allocate_ready_runs_without_a_pool_is_unchanged(monkeypatch):
+    monkeypatch.setattr(storage, "get_sde_type",
+                        lambda type_id: (type_id, 1, _NAMES.get(type_id, str(type_id)), 1.0, 1, 1, 0, None))
+    ledger = _FakeLedger({30: 300.0})
+    ready, blockers = engine._allocate_ready_runs(
+        [("a", 10, 10, [(30, 1000.0)])], {}, ledger, lambda _t: None, tier=lambda _t: 0)
+    assert ready["a"] == 3
+    assert ledger.stock[30] == pytest.approx(0.0)
+    assert [(b.covered, b.from_jobs) for b in blockers["a"]] == [(300.0, 0.0)]
+
+
+@pg_helpers.postgres_required()
+def test_asset_plan_counts_job_output_before_the_window_as_ready(monkeypatch, reaction_bom, tenant):
+    # Nothing in the hangar; reaction jobs ending before the window deliver
+    # plenty of Moon and Fuel. The solver counts that as on hand at the
+    # window start, so the asset plan gives those runs slots, marked as
+    # waiting for delivery (user decision 2026-12-18).
+    monkeypatch.setattr(
+        reaction_capacity, "window_state",
+        lambda cfg, **k: WindowState(
+            total_slots=5, busy_slots=0, free_slots=5,
+            busy_slots_w2=0, free_slots_w2=5,
+            on_hand_from_jobs={30: 1_000_000.0, 20: 100_000.0},
+            incoming1_from_jobs={}, incoming2_from_jobs={},
+        ),
+    )
+    monkeypatch.setattr(engine, "_PlanContext", _fake_ctx([(1, "Component", 10, 0, 0)]))
+    cfg = ProductionConfig(
+        component_overbuild=0.0, reaction_capacity_enabled=True, reaction_slot_override=5,
+    )
+
+    asset = engine.plan_asset_optimized(cfg)
+
+    rx = [j for j in asset["jobs"] if j.activity == "Reaction"]
+    assert rx
+    for job in rx:
+        assert job.runs_ready_now == 0
+        assert job.runs_ready_at_window == job.job_runs
+        assert job.blockers == []
+        assert {b.type_id for b in job.awaiting_delivery} == {30, 20}
+        assert job.recommended_slots and job.recommended_slots <= job.formulas_needed
+        slots, per, at_max = job.recommended_slots, job.runs_per_slot, job.slots_at_runs_per_slot
+        assert at_max * per + (slots - at_max) * (per - 1) == job.runs_ready_at_window
+    assert sum(j.recommended_slots for j in rx) <= asset["reaction_capacity"]["slots_used"]
