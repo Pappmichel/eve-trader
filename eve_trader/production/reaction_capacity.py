@@ -43,6 +43,14 @@ _MIP_TIME_LIMIT_SECONDS = 10.0
 # slack is repeated with those fixed and priced at 0 (``solve``).
 _MIP_REL_GAP = 1e-4
 _MIP_ABS_GAP = 100_000.0
+# The buffer solve's objective is dominated by the value of the open buffer
+# (tens of millions of units), so 1e-4 of it is already about a tenth of one
+# slot's value. Since the buffer is valued in W2 too (D9), proving 1e-4 hit
+# the time limit on 50-recipe, 198-slot synthetic layers although the
+# incumbent was optimal after about a second. Measured on 13 such layers
+# (2026-12-18): 3e-4 took up to 5.2 s, 5e-4 up to 2.5 s and lost at most
+# 0.27 of one slot's buffer value, 1e-3 lost up to 0.54.
+_BUFFER_MIP_REL_GAP = 5e-4
 # HiGHS accepts an integer job count up to 1e-6 off a whole number, so runs can
 # sit that share of a job above fit x jobs (seen on production: 12.000000783
 # jobs, 2664.00017 runs at fit 222). Excess up to this many jobs is solver
@@ -51,6 +59,15 @@ _JOB_NOISE_TOL = 1e-5
 # Carry value per unit as a share of the buy price. Below 1 so buying a
 # unit only to hold it never ties with leaving it out of the plan.
 _CARRY_VALUE_SHARE = 0.99
+# Overbuild buffer (D9): a buffer unit still open at the end of W2 costs this
+# share of the unit value on top of the W1 short, so a unit W1 leaves open but
+# W2 fills is worth ``k x value`` and one W1 fills ``(1 + k) x value``: W1
+# filling always wins, W2 filling (W1 intermediates -> W2 composites) still
+# beats idle slots. 0.5 because W2 is a preview that is re-planned next cycle
+# (its jobs are not executed yet and its demand may change), so a unit there
+# is worth less than one made now, but it must be worth enough to pay for raw
+# inputs and fees, which are a small share of a reaction product's value.
+_BUFFER_W2_VALUE_SHARE = 0.5
 
 
 # ------------------------------------------------------------------ inputs
@@ -125,6 +142,10 @@ class ReactionWindow:
     # internally). Raw inputs for buffer jobs may be bought.
     buffer: Mapping[int, float] = field(default_factory=dict)
     buffer_buy_cap: Optional[Mapping[int, float]] = None
+    # W2 purchases of reaction products in the buffer solve, capped like
+    # ``buffer_buy_cap`` at the first stage's W2 purchases (set by ``solve``),
+    # so filling the buffer by the end of W2 never buys a reaction product.
+    buffer_buy2_cap: Optional[Mapping[int, float]] = None
     # Alchemy only on idle slots (user decision 2026-11-07): minimum W1 / W2
     # runs per normal recipe key, from the solve without alchemy, so alchemy
     # can fill free slots but never displace a normal run. Set by ``solve``.
@@ -228,6 +249,9 @@ class ReactionPlan:
     # W1 leaves unfilled (no slot or formula was worth spending on them).
     buffer_target: Mapping[int, float] = field(default_factory=dict)
     buffer_open: Mapping[int, float] = field(default_factory=dict)
+    # Buffer units still open after the W2 preview (W1 intermediates reacted
+    # into buffered composites in W2). Never above ``buffer_open``.
+    buffer_open_after_w2: Mapping[int, float] = field(default_factory=dict)
     # False when the solver reported a failure for this plan (a "Solver: ..."
     # warning). A time limit or an LP solution rounded to whole jobs is a
     # degraded result, not a failure, and leaves this True.
@@ -487,10 +511,12 @@ def _solve_stages(layer: ReactionLayer, window: ReactionWindow) -> ReactionPlan:
         p: window.buffer_of(p) for p in window.buffer if window.buffer_of(p) > _EPS
     }
     if not buffer or not layer.recipes:
-        return _solve_core(layer, replace(window, buffer={}, buffer_buy_cap=None))
+        return _solve_core(layer, replace(
+            window, buffer={}, buffer_buy_cap=None, buffer_buy2_cap=None))
 
     hard = window.hard_demand()
-    hard_window = replace(window, demand=hard, buffer={}, buffer_buy_cap=None)
+    hard_window = replace(
+        window, demand=hard, buffer={}, buffer_buy_cap=None, buffer_buy2_cap=None)
     base = _solve_core(layer, hard_window)
     # Demand stage 1 could not cover stays uncovered; the buffer goes on top.
     stage2_demand = {
@@ -501,8 +527,15 @@ def _solve_stages(layer: ReactionLayer, window: ReactionWindow) -> ReactionPlan:
     cap = {
         p: float(base.buy.get(p, 0.0)) for p in layer.product_ids
     }
+    # W2 as well: a buffer unit filled by the end of W2 must not buy a
+    # reaction product either (only raw inputs).
+    base_buy2 = base.next_window.buy if base.next_window is not None else {}
+    cap2 = {
+        p: float(base_buy2.get(p, 0.0)) for p in layer.product_ids
+    }
     soft_window = replace(
-        window, demand=stage2_demand, buffer=buffer, buffer_buy_cap=cap)
+        window, demand=stage2_demand, buffer=buffer, buffer_buy_cap=cap,
+        buffer_buy2_cap=cap2)
     soft = _solve_core(layer, soft_window)
     worse = any(
         qty > float(base.unmet_demand.get(p, 0.0)) * (1 + 1e-6) + 1.0
@@ -518,6 +551,7 @@ def _solve_stages(layer: ReactionLayer, window: ReactionWindow) -> ReactionPlan:
                 [*base.warnings, "Buffer solve failed; buffer left open"])),
             buffer_target=buffer,
             buffer_open=dict(buffer),
+            buffer_open_after_w2=dict(buffer),
         )
     unmet = dict(base.unmet_demand)
     for p, qty in soft.unmet_demand.items():
@@ -551,7 +585,14 @@ def _solve_core(layer: ReactionLayer, window: ReactionWindow) -> ReactionPlan:
     hard_first = bool(window.buffer) and not any(
         r.fit > 0 and r.product_type_id in window.manual_build for r in layer.recipes
     )
-    primary = _solve_mip(layer, window, allow_defer=allow_defer, hard_w1_slots=hard_first)
+    # Buffer solve: need shorts fixed at 0 first (``no_hard_shorts``); only
+    # if that is infeasible does the penalised model run.
+    primary = _solve_mip(
+        layer, window, allow_defer=allow_defer, hard_w1_slots=hard_first,
+        no_hard_shorts=bool(window.buffer))
+    if window.buffer and not primary.success and not primary.mip_time_limit:
+        primary = _solve_mip(
+            layer, window, allow_defer=allow_defer, hard_w1_slots=hard_first)
     if hard_first and not primary.success and not primary.mip_time_limit:
         # Infeasible under the cap (the purchase caps can do that): solve with
         # slack so the handling below can react to it.
@@ -636,6 +677,7 @@ def _solve_core(layer: ReactionLayer, window: ReactionWindow) -> ReactionPlan:
         formulas_to_buy_isk=plan.formulas_to_buy_isk,
         buffer_target=plan.buffer_target,
         buffer_open=plan.buffer_open,
+        buffer_open_after_w2=plan.buffer_open_after_w2,
         solve_ok=solve_ok and plan.solve_ok,
     )
 
@@ -650,8 +692,17 @@ def _short1_cost(window: ReactionWindow, product_id: int) -> float:
     return _SHORT_PENALTY
 
 
+def _buffer_short2_cost(window: ReactionWindow, product_id: int) -> float:
+    """Objective price of one buffer unit still open at the end of W2, on top
+    of its W1 short (``_BUFFER_W2_VALUE_SHARE``)."""
+    return _BUFFER_W2_VALUE_SHARE * _short1_cost(window, product_id)
+
+
 def _penalty_cost(raw: "_RawSolve", window: ReactionWindow) -> float:
-    """ISK value of the solve's shorts and slot slack in its objective."""
+    """ISK value of the solve's shorts and slot slack in its objective.
+
+    ``bshort2`` (buffer open after W2) is not part of it: the penalty repeat
+    leaves it free and priced, so it stays in the repeat's own objective."""
     return (
         sum(_short1_cost(window, p) * q for p, q in raw.short1.items())
         + _SHORT_PENALTY * sum(raw.short2.values())
@@ -736,6 +787,8 @@ class _RawSolve:
     jobs1_raw: dict[str, float] = field(default_factory=dict)  # unrounded
     # Owned stock kept past W2 that earns the carry credit (keep[m]).
     keep: dict[int, float] = field(default_factory=dict)
+    # Buffer units still open at the end of W2 (bshort2[p], D9).
+    bshort2: dict[int, float] = field(default_factory=dict)
 
 
 def _material_ids(layer: ReactionLayer, window: ReactionWindow) -> list[int]:
@@ -761,6 +814,7 @@ def _solve_mip(
     fix_jobs: Optional[tuple[Mapping[str, int | float], Mapping[str, int | float]]] = None,
     continuous: bool = False,
     hard_w1_slots: bool = False,
+    no_hard_shorts: bool = False,
     fixed_penalties: Optional["_RawSolve"] = None,
     fixed_shorts: Optional["_RawSolve"] = None,
 ) -> _RawSolve:
@@ -768,12 +822,20 @@ def _solve_mip(
 
     Integer variables: ``jobs1`` and ``new_formulas`` only; ``jobs2`` is
     continuous (W2 preview). ``force_defer`` sets exact defer values
-    (chaining probe). ``hard_w1_slots`` fixes the W1 slot slack at 0.
+    (chaining probe). ``hard_w1_slots`` fixes the W1 slot slack at 0;
+    ``no_hard_shorts`` fixes every short except a W1 buffer short at 0.
     ``fixed_penalties`` fixes short and slot slack at that solve's values and
     prices them at 0, so the MIP gap measures ISK only.
-    ``fixed_shorts`` fixes only short1/short2 at that solve's values (priced
-    at 0) and leaves slot slack free: the chaining probe compares both sides
-    with the same open buffer (_chaining_comparisons).
+    ``fixed_shorts`` fixes only short1/short2/bshort2 at that solve's values
+    (priced at 0) and leaves slot slack free: the chaining probe compares both
+    sides with the same open buffer (_chaining_comparisons).
+
+    Buffer (D9): ``short1[p]`` up to the buffer is a W1-open unit (priced
+    ``_short1_cost``); ``bshort2[p] <= short1[p]`` is the part still open at
+    the end of W2 (priced ``_buffer_short2_cost`` on top). It replaces
+    ``short1`` in the W2 coverage row, so W2 jobs may fill what W1 left open
+    but never drain buffer W1 filled. ``fixed_penalties`` leaves ``bshort2``
+    free and priced: an open buffer unit is a choice, not a penalty.
     """
     recipes = list(layer.recipes)
     n_r = len(recipes)
@@ -788,7 +850,7 @@ def _solve_mip(
     # Layout:
     # runs1[n_r] | runs2[n_r] | jobs1[n_r] | jobs2[n_r] | new_f[n_r]
     # | buy1[n_m] | buy2[n_m] | short1[n_p] | short2[n_p] | defer[n_p]
-    # | slack1 | slack2 | keep[n_m]
+    # | slack1 | slack2 | keep[n_m] | bshort2[n_p]
     i_runs1 = 0
     i_runs2 = n_r
     i_jobs1 = 2 * n_r
@@ -802,7 +864,8 @@ def _solve_mip(
     i_slack1 = i_defer + n_p
     i_slack2 = i_slack1 + 1
     i_keep = i_slack2 + 1
-    n_vars = i_keep + n_m
+    i_bshort2 = i_keep + n_m
+    n_vars = i_bshort2 + n_p
 
     slots1 = int(slots1_override) if slots1_override is not None else int(window.slots)
     slots2 = int(window.slots_w2)
@@ -896,23 +959,41 @@ def _solve_mip(
     # Overbuild buffer (D9 revised): a W1 short up to the buffer costs the
     # product's buy price instead of the penalty; more than that cannot be
     # short. Reaction-product purchases are capped (``solve`` stage 2).
+    # A buffer unit still open after W2 costs a share of it on top
+    # (``bshort2``, 0 for products without buffer).
     for p in products:
+        bounds[i_bshort2 + prod_index[p]] = (0.0, 0.0)
         if p in window.buffer:
             c[i_short1 + prod_index[p]] = _short1_cost(window, p)
             bounds[i_short1 + prod_index[p]] = (0.0, window.buffer_of(p))
-    if window.buffer_buy_cap is not None:
+            c[i_bshort2 + prod_index[p]] = _buffer_short2_cost(window, p)
+            bounds[i_bshort2 + prod_index[p]] = (0.0, window.buffer_of(p))
+    for offset, buy_cap in ((i_buy1, window.buffer_buy_cap),
+                            (i_buy2, window.buffer_buy2_cap)):
+        if buy_cap is None:
+            continue
         for m in layer.product_ids:
             if m not in mat_index:
                 continue
-            lo, hi = bounds[i_buy1 + mat_index[m]]
-            cap = max(0.0, float(window.buffer_buy_cap.get(m, 0.0)))
-            bounds[i_buy1 + mat_index[m]] = (lo, cap if hi is None else min(hi, cap))
+            lo, hi = bounds[offset + mat_index[m]]
+            cap = max(0.0, float(buy_cap.get(m, 0.0)))
+            bounds[offset + mat_index[m]] = (lo, cap if hi is None else min(hi, cap))
     if hard_w1_slots:
         bounds[i_slack1] = (0.0, 0.0)
+    if no_hard_shorts:
+        # Buffer solve: the need is coverable (stage 1 covered it within the
+        # same purchase caps), so need shorts are fixed at 0. With them free
+        # at the penalty, HiGHS' heuristics kept incumbents that left need
+        # open to fill buffer and ran into the time limit.
+        for p in products:
+            if p not in window.buffer:
+                bounds[i_short1 + prod_index[p]] = (0.0, 0.0)
+            bounds[i_short2 + prod_index[p]] = (0.0, 0.0)
     if fixed_shorts is not None:
         for p in products:
             for offset, found in ((i_short1, fixed_shorts.short1),
-                                  (i_short2, fixed_shorts.short2)):
+                                  (i_short2, fixed_shorts.short2),
+                                  (i_bshort2, fixed_shorts.bshort2)):
                 qty = float(found.get(p, 0.0))
                 bounds[offset + prod_index[p]] = (qty, qty)
                 c[offset + prod_index[p]] = 0.0
@@ -1016,8 +1097,9 @@ def _solve_mip(
         row[i_buy2 + mat_index[p]] = -1.0
         row[i_short2 + prod_index[p]] = -1.0
         if p in window.buffer:
-            # A buffer unit W1 left open need not exist after W2 either.
-            row[i_short1 + prod_index[p]] = -1.0
+            # A buffer unit still open after W2 need not exist then
+            # (bshort2 <= short1, row below: W2 may fill a W1-open unit).
+            row[i_bshort2 + prod_index[p]] = -1.0
         demand1 = float(window.demand.get(p, 0.0))
         demand2 = window.demand2(p)
         a_rows.append(row)
@@ -1027,6 +1109,18 @@ def _solve_mip(
             + float(window.incoming2.get(p, 0.0))
             - demand1 - demand2
         )
+
+    # Buffer: W2 only fills what W1 left open, never drains a W1-filled
+    # unit, so W2 demand is covered exactly as without bshort2.
+    # bshort2 - short1 <= 0
+    for p in products:
+        if p not in window.buffer:
+            continue
+        row = _new_row()
+        row[i_bshort2 + prod_index[p]] = 1.0
+        row[i_short1 + prod_index[p]] = -1.0
+        a_rows.append(row)
+        b_rows.append(0.0)
 
     # Carry value: keep <= stock left after W2 (shorts never count):
     # keep - buy1 - buy2 - sum net*(runs1+runs2)
@@ -1110,7 +1204,7 @@ def _solve_mip(
         kwargs["integrality"] = integrality
         kwargs["options"] = {
             "time_limit": _MIP_TIME_LIMIT_SECONDS,
-            "mip_rel_gap": _MIP_REL_GAP,
+            "mip_rel_gap": _BUFFER_MIP_REL_GAP if window.buffer else _MIP_REL_GAP,
             "mip_abs_gap": _MIP_ABS_GAP,
         }
     with warnings.catch_warnings():
@@ -1178,6 +1272,7 @@ def _solve_mip(
         short2=_pos_map_prod(i_short2),
         defer=_pos_map_prod(i_defer),
         keep=_pos_map_mat(i_keep),
+        bshort2=_pos_map_prod(i_bshort2),
         slot_slack1=max(0.0, float(x[i_slack1])),
         slot_slack2=max(0.0, float(x[i_slack2])),
         objective=float(result.fun) if result.x is not None else 0.0,
@@ -1682,7 +1777,9 @@ def _finalize(
     )
 
     slot_shadow, formula_shadows = _shadow_prices(layer, window, raw, base_lp)
-    buffer_open = _buffer_open(layer, window, runs1, buy1)
+    buffer_open = _buffer_open(layer, window, runs1, buy1, raw.runs2, buy2)
+    buffer_open_after_w2 = _buffer_open_after_w2(
+        layer, window, runs1, raw.runs2, buy1, buy2, buffer_open)
 
     by_key = {r.key: r for r in layer.recipes}
     formulas_count = sum(int(n) for n in new_f.values() if n)
@@ -1710,8 +1807,62 @@ def _finalize(
         formulas_to_buy_isk=formulas_isk,
         buffer_target={p: window.buffer_of(p) for p in window.buffer},
         buffer_open=buffer_open,
+        buffer_open_after_w2=buffer_open_after_w2,
         solve_ok=not _raw_solve_failed(raw),
     )
+
+
+def _net_output(
+    layer: ReactionLayer, *runs_maps: Mapping[str, float],
+) -> dict[int, float]:
+    """Output minus input per material over the given runs."""
+    by_key = {r.key: r for r in layer.recipes}
+    net: dict[int, float] = {}
+    for runs in runs_maps:
+        for key, n_runs in runs.items():
+            if n_runs <= 0:
+                continue
+            recipe = by_key[key]
+            for m, qty in recipe.outputs.items():
+                net[m] = net.get(m, 0.0) + float(qty) * n_runs
+            for m, qty in recipe.inputs.items():
+                net[m] = net.get(m, 0.0) - float(qty) * n_runs
+    return net
+
+
+def _buffer_open_after_w2(
+    layer: ReactionLayer,
+    window: ReactionWindow,
+    runs1: Mapping[str, float],
+    runs2: Mapping[str, float],
+    buy1: Mapping[int, float],
+    buy2: Mapping[int, float],
+    open_w1: Mapping[int, float],
+) -> dict[int, float]:
+    """Buffer units still open after the W2 preview: stock at the end of W2
+    (on hand, all incoming, purchases of both windows, net output of the
+    rounded W1 runs and the W2 preview runs) above the demand without buffer
+    of both windows, compared with the buffer target. W2 only fills what W1
+    left open (``bshort2 <= short1``), so this never exceeds ``open_w1``."""
+    if not window.buffer:
+        return {}
+    net = _net_output(layer, runs1, runs2)
+    hard = window.hard_demand()
+    out: dict[int, float] = {}
+    for p in window.buffer:
+        target = window.buffer_of(p)
+        if target <= _EPS:
+            continue
+        left = (
+            float(window.on_hand.get(p, 0.0)) + float(window.incoming1.get(p, 0.0))
+            + float(window.incoming2.get(p, 0.0))
+            + float(buy1.get(p, 0.0)) + float(buy2.get(p, 0.0))
+            + net.get(p, 0.0) - hard.get(p, 0.0) - window.demand2(p)
+        )
+        open_qty = min(target - max(0.0, left), float(open_w1.get(p, 0.0)))
+        if open_qty > _EPS:
+            out[p] = open_qty
+    return out
 
 
 def _buffer_open(
@@ -1719,22 +1870,18 @@ def _buffer_open(
     window: ReactionWindow,
     runs1: Mapping[str, float],
     buy1: Mapping[int, float],
+    runs2: Mapping[str, float],
+    buy2: Mapping[int, float],
 ) -> dict[int, float]:
     """Buffer units W1 leaves unfilled: stock after W1 (on hand, incoming
     before W2, purchases, net W1 output) above the demand without buffer,
-    compared with the buffer target."""
+    compared with the buffer target. Stock the W2 preview runs consume (and
+    W2 purchases do not cover) is an input, not buffer: W2 jobs cannot use a
+    filled buffer unit (``_solve_mip``'s W2 input row)."""
     if not window.buffer:
         return {}
-    by_key = {r.key: r for r in layer.recipes}
-    net: dict[int, float] = {}
-    for key, n_runs in runs1.items():
-        if n_runs <= 0:
-            continue
-        recipe = by_key[key]
-        for m, qty in recipe.outputs.items():
-            net[m] = net.get(m, 0.0) + float(qty) * n_runs
-        for m, qty in recipe.inputs.items():
-            net[m] = net.get(m, 0.0) - float(qty) * n_runs
+    net = _net_output(layer, runs1)
+    w2_inputs = _w1_consumption(layer, runs2)
     hard = window.hard_demand()
     out: dict[int, float] = {}
     for p in window.buffer:
@@ -1744,6 +1891,7 @@ def _buffer_open(
         left = (
             float(window.on_hand.get(p, 0.0)) + float(window.incoming1.get(p, 0.0))
             + float(buy1.get(p, 0.0)) + net.get(p, 0.0) - hard.get(p, 0.0)
+            - max(0.0, w2_inputs.get(p, 0.0) - float(buy2.get(p, 0.0)))
         )
         open_qty = target - max(0.0, left)
         if open_qty > _EPS:
@@ -1845,6 +1993,12 @@ def _chaining_comparisons(
     for product_id, choice in window.chain_choice.items():
         if choice == "wait" and product_id in layer.product_ids:
             affected.setdefault(product_id, set())
+    # A product with only buffer demand has nothing to defer (W1 buffer runs
+    # of it reach the first loop when its inputs are short on hand).
+    affected = {
+        p: ids for p, ids in affected.items()
+        if hard.get(p, 0.0) > _EPS or window.chain_choice.get(p) == "wait"
+    }
 
     buy_now_cost = _real_cost(layer, window, base_lp) if base_lp.success else plan.total_cost
     comparisons: list[ChainingComparison] = []
@@ -2427,6 +2581,7 @@ def plan_payload(
                 "target": target,
                 "open": float(plan.buffer_open.get(p, 0.0)),
                 "filled": max(0.0, target - float(plan.buffer_open.get(p, 0.0))),
+                "open_after_w2": float(plan.buffer_open_after_w2.get(p, 0.0)),
             }
             for p, target in plan.buffer_target.items()
             if target > _EPS

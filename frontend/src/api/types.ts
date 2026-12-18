@@ -612,6 +612,8 @@ export interface ReactionBufferRow {
   target: number
   filled: number
   open: number
+  /** Still open after the W2 preview (W1 intermediates reacted into buffer in W2). */
+  open_after_w2?: number
 }
 
 export interface ReactionCapacityStatus {

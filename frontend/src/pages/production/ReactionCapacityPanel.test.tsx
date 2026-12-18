@@ -131,7 +131,8 @@ describe('ReactionCapacityPanel', () => {
     renderPanel({
       ...BLOCK,
       buffer: [
-        { product_type_id: 16678, type_name: 'Tungsten Carbide', target: 1000, filled: 400, open: 600 },
+        { product_type_id: 16678, type_name: 'Tungsten Carbide', target: 1000, filled: 400, open: 600,
+          open_after_w2: 200 },
         { product_type_id: 16679, type_name: 'Fernite Carbide', target: 500, filled: 500, open: 0 },
       ],
     })
@@ -140,6 +141,8 @@ describe('ReactionCapacityPanel', () => {
     await user.click(screen.getByTestId('reaction-buffer-toggle'))
     expect(screen.getByText('Tungsten Carbide')).toBeInTheDocument()
     expect(screen.getByText(/never bought/)).toBeInTheDocument()
+    expect(screen.getByText('Open after next window')).toBeInTheDocument()
+    expect(screen.getByText('200')).toBeInTheDocument()
   })
 
   it('names the reason when the next window uses the backlog', () => {
