@@ -11,6 +11,7 @@ import { SellSideDetail } from './SellSideDetail'
 import { StalePlanAlert } from './StalePlanAlert'
 import { PriceDataAlert } from './PriceDataAlert'
 import ReactionCapacityPanel from './ReactionCapacityPanel'
+import { formulasText } from './reactionFormulas'
 import { useAction } from '../../hooks/useAction'
 import { isk, pct, qty } from '../../format'
 
@@ -60,9 +61,7 @@ export default function BuildList() {
                 {row.reaction_jobs} job{row.reaction_jobs === 1 ? '' : 's'}
                 {row.reaction_runs_per_job != null ? ` × ${row.reaction_runs_per_job.toFixed(1)} runs/job` : ''}
                 {row.recipe_source === 'alchemy' ? ' · alchemy' : ' · normal'}
-                {row.formulas_owned != null && row.formulas_needed != null
-                  ? ` · formulas ${row.formulas_owned}/${row.formulas_needed}`
-                  : ''}
+                {formulasText(row)}
               </Text>
             )}
           </Stack>

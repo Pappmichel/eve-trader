@@ -1361,3 +1361,86 @@ def test_buffer_solve_falls_back_to_slack_when_the_hard_cap_is_infeasible(monkey
     assert calls[1].get("hard_w1_slots") is True and not calls[1].get("no_hard_shorts")
     assert not calls[2].get("hard_w1_slots")
     assert plan.jobs_used <= 2
+
+
+# --- Formulas for the next window (D11) and the order share of solver jobs
+def test_w1_allocation_reports_the_next_windows_formula_need():
+    # The Buy List buys formulas for W2's jobs now (D11); the W1 row carries
+    # that need so "owned / needed now" can explain the purchase.
+    recipe = _recipe("normal:1", 1, seconds=86400, fee=100.0, fit=10, formulas=1,
+                     formula_price=1000.0, outputs={1: 100.0}, inputs={9000: 1.0})
+    window = replace(
+        _window({1: 500.0}, slots=10, on_hand={9000: 100_000.0},
+                prices={1: 500_000.0, 9000: 1.0}),
+        cycle_demand={1: 3000.0})
+
+    plan = solve(ReactionLayer(recipes=[recipe]), window)
+
+    alloc = {r.recipe_key: r for r in plan.recipes}["normal:1"]
+    w2 = {r.recipe_key: r for r in plan.next_window.recipes}["normal:1"]
+    assert alloc.formulas_needed_next_window == w2.jobs == 2
+    assert alloc.formulas_to_buy == max(alloc.jobs, alloc.formulas_needed_next_window) - 1
+
+
+@pytest.mark.parametrize("w1_jobs, owned, expected", [
+    (4, 20, "formula_next_window"),   # live 2026-12-19: Sylramic Fibers 20 owned, 4 now, 27 next window
+    (6, 5, "formula"),                # this window's jobs already need it
+])
+def test_formula_buy_reason_names_the_next_window(monkeypatch, w1_jobs, owned, expected):
+    from eve_trader.production import engine, pricing
+    from eve_trader.production.reaction_capacity import RecipeAllocation
+    monkeypatch.setattr(pricing, "buy_price", lambda *a, **k: 1000.0)
+    monkeypatch.setattr(engine, "_haul_volume", lambda type_id, cfg: 0.0)
+    recipe = _recipe("normal:1", 1, formulas=owned)
+    plan = ReactionPlan(
+        recipes=(RecipeAllocation("normal:1", 1, w1_jobs, 100.0, 25.0, {1: 10_000.0}, 7, 27),),
+        buy={}, total_cost=0.0, slot_shadow_price=0.0, formula_shadow_prices={}, warnings=(),
+        jobs_used=w1_jobs, slots=30)
+
+    _runs, buys, reason, _given_up, _keys = apply_plan_to_build_buy(
+        ReactionLayer(recipes=[recipe]), plan, cost_memo={}, home={}, jita={}, cfg=ProductionConfig())
+
+    assert buys[recipe.blueprint_type_id] == 7.0
+    assert reason[recipe.blueprint_type_id] == expected
+
+
+def _chain_plan():
+    from eve_trader.production.reaction_capacity import RecipeAllocation
+    # Composite 20 (100 units/run, 100 x intermediate 10 per run) and
+    # intermediate 10 (200 units/run), both pooled by the solver.
+    layer = ReactionLayer(recipes=[
+        _recipe("normal:20", 20, inputs={10: 100.0}, outputs={20: 100.0}),
+        _recipe("normal:10", 10, inputs={9000: 1.0}, outputs={10: 200.0}),
+    ])
+    plan = ReactionPlan(
+        recipes=(
+            RecipeAllocation("normal:20", 20, 1, 10.0, 10.0, {20: 1000.0}, 0),
+            RecipeAllocation("normal:10", 10, 1, 10.0, 10.0, {10: 2000.0}, 0),
+        ),
+        buy={}, total_cost=0.0, slot_shadow_price=0.0, formula_shadow_prices={}, warnings=(),
+        jobs_used=2, slots=10)
+    return layer, plan
+
+
+def test_order_share_of_solver_jobs_takes_stock_first_and_follows_the_chain():
+    from eve_trader.production.reaction_capacity import order_runs_from_plan
+    layer, plan = _chain_plan()
+    window = _window({20: 1000.0}, on_hand={20: 100.0})
+
+    runs, ids = order_runs_from_plan(layer, window, plan, {20: 400.0}, {20: {"order-a"}})
+
+    # 100 of the order's 400 come from stock; 300 of the 1000 built -> 3 runs.
+    assert runs["normal:20"] == pytest.approx(3.0)
+    # Those 3 runs consume 300 of intermediate 10; 300 of 2000 built -> 1.5 runs.
+    assert runs["normal:10"] == pytest.approx(1.5)
+    assert ids == {"normal:20": {"order-a"}, "normal:10": {"order-a"}}
+
+
+def test_order_share_is_empty_when_stock_covers_the_order():
+    from eve_trader.production.reaction_capacity import order_runs_from_plan
+    layer, plan = _chain_plan()
+    window = _window({20: 1000.0}, on_hand={20: 300.0}, incoming1={20: 200.0})
+
+    runs, ids = order_runs_from_plan(layer, window, plan, {20: 400.0}, {20: {"order-a"}})
+
+    assert runs == {} and ids == {}

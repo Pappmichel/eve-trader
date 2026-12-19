@@ -29,6 +29,7 @@ const CAPACITY_REASON_TEXT: Record<string, string> = {
   capacity: 'Reaction capacity: slots or formulas were not enough to build it.',
   inputs: 'Reaction slots were free, but its reaction inputs are not on hand for this window.',
   formula: 'Formula purchase for the reaction plan.',
+  formula_next_window: 'Formula purchase for the next reaction window: the owned formulas cover this window, not the next one.',
 }
 
 function reasonText(row: BuyListEntry): string {
