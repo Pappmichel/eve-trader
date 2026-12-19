@@ -270,6 +270,21 @@ own ME and rounding. The result is a binary search over a pooled,
 `_expand_all`-shaped walk; the bottleneck is what is short at max + 1. When no
 original is owned it also reports what materials alone would allow.
 
+## Logistics "Pull From" reaches every location (2026-12-19)
+
+A short Logistics row lists where to fetch the missing units, in this order:
+the warehouse (`distribution_source_location_id`, else home), other category
+stations' surplus over their own demand, this category's former stations,
+then any other location that holds the item: another category's former
+station, a structure that was never assigned, an office
+(`engine._stock_holders_lookup`, largest pile first). Before, the chain
+stopped after the category's own former stations, so 23 Gravimetric-FTL
+Interlink Communicators at a former Large Ships station never showed as a
+source for the Capital Ship row. The same owner, excluded-system and
+strategic-reserve-hangar filters apply; manual stock counts only with a known
+location. A pile is handed out once across all rows. Market Restock keeps its
+narrower source list (category stations, current or former).
+
 ## Structure rigs per job category (Logistics page)
 
 Every structure/rig bonus goes through `engine._facility_mults` /

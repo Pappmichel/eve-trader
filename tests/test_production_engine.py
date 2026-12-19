@@ -120,6 +120,10 @@ def _logistics_bulk_stock_from_single_stubs(request, monkeypatch):
 
     monkeypatch.setattr(storage, "esi_stock_at_location_bulk", bulk)
     monkeypatch.setattr(storage, "manual_stock_at_location_bulk", manual_bulk)
+    # The pull chain's "anywhere else" stop (_stock_holders_lookup): no stock
+    # elsewhere unless a test says so (_stub_holders).
+    monkeypatch.setattr(storage, "esi_stock_by_location_bulk", lambda type_ids, **kwargs: {t: {} for t in type_ids})
+    monkeypatch.setattr(storage, "manual_stock_by_location_bulk", lambda type_ids: {t: {} for t in type_ids})
 
 
 @pytest.fixture(autouse=True)
@@ -4919,6 +4923,110 @@ def test_logistics_status_picks_richest_orphaned_location_first(monkeypatch):
     assert _pulls(rows[0]) == [(1002, 9.0), (1001, 1.0)]
 
 
+def _stub_holders(monkeypatch, esi_by_location, manual_by_location=None):
+    calls = []
+
+    def fake_by_location(type_ids, **kwargs):
+        calls.append((list(type_ids), kwargs))
+        return {tid: dict(esi_by_location.get(tid, {})) for tid in type_ids}
+
+    monkeypatch.setattr(storage, "esi_stock_by_location_bulk", fake_by_location)
+    monkeypatch.setattr(storage, "manual_stock_by_location_bulk",
+                        lambda type_ids: {tid: dict((manual_by_location or {}).get(tid, {})) for tid in type_ids})
+    return calls
+
+
+def test_logistics_status_pulls_from_another_categorys_former_station(monkeypatch):
+    # Live 2026-12-19: 23 Gravimetric-FTL Interlink Communicators sat at a
+    # former Large Ships station; the Capital Ship row named no source.
+    cfg = ProductionConfig(distribution_source_location_id=None, home_location_id=None)
+    monkeypatch.setattr(storage, "load_category_locations",
+                        lambda: {"Capital Ship": 2002, "Large Ships": 1003})
+    monkeypatch.setattr(storage, "load_category_location_options",
+                        lambda: {"Capital Ship": [2002], "Large Ships": [1001, 1003]})
+    _stub_material_demand(monkeypatch)
+    monkeypatch.setattr(storage, "esi_stock_at_location",
+                        lambda type_id, location_id, **kwargs: {1001: 23.0}.get(location_id, 0.0))
+    _stub_holders(monkeypatch, {2: {1001: 23.0}})
+
+    rows = engine.logistics_status([_build_job(category="Capital Ship")], cfg)
+
+    assert _pulls(rows[0]) == [(1001, 10.0)]
+
+
+def test_logistics_status_pulls_from_a_never_assigned_location_last(monkeypatch):
+    # Own former station first, then anywhere else (largest first); the
+    # category stations themselves are never offered twice.
+    cfg = ProductionConfig(distribution_source_location_id=None, home_location_id=None)
+    monkeypatch.setattr(storage, "load_category_locations", lambda: {"Reactions": 1002})
+    monkeypatch.setattr(storage, "load_category_location_options", lambda: {"Reactions": [1001, 1002]})
+    _stub_material_demand(monkeypatch)
+    stock = {1001: 3.0, 1002: 0.0, 5001: 2.0, 5002: 4.0}
+    monkeypatch.setattr(storage, "esi_stock_at_location",
+                        lambda type_id, location_id, **kwargs: stock.get(location_id, 0.0))
+    _stub_holders(monkeypatch, {2: {1001: 3.0, 1002: 0.0, 5001: 2.0, 5002: 4.0}})
+
+    rows = engine.logistics_status([_build_job(category="Reactions")], cfg)
+
+    assert _pulls(rows[0]) == [(1001, 3.0), (5002, 4.0), (5001, 2.0)]
+
+
+def test_logistics_status_anywhere_else_units_go_out_once(monkeypatch):
+    # 1001 is Reactions' former station and "anywhere else" for Equipment:
+    # its 12 units cover the larger shortfall first and the rest after.
+    cfg = ProductionConfig(distribution_source_location_id=None, home_location_id=None)
+    monkeypatch.setattr(storage, "load_category_locations", lambda: {"Reactions": 1002, "Equipment": 1003})
+    monkeypatch.setattr(storage, "load_category_location_options", lambda: {"Reactions": [1001, 1002]})
+    monkeypatch.setattr(engine, "classify_activity", lambda type_id: ("Tech I", (type_id + 100, 1, 1.0)))
+    monkeypatch.setattr(engine, "_direct_material_mult", lambda *a, **k: 1.0)
+    monkeypatch.setattr(storage, "get_blueprint_materials",
+                        lambda blueprint_id, activity_id: [(2, 10.0 if blueprint_id == 101 else 5.0)])
+    monkeypatch.setattr(storage, "get_sde_type", lambda type_id: (type_id, 1, f"Item{type_id}", 1.0, 1, 1, 0, None))
+    monkeypatch.setattr(storage, "esi_stock_at_location",
+                        lambda type_id, location_id, **kwargs: {1001: 12.0}.get(location_id, 0.0))
+    _stub_holders(monkeypatch, {2: {1001: 12.0}})
+
+    rows = engine.logistics_status(
+        [_build_job(type_id=1, category="Reactions"), _build_job(type_id=2, category="Equipment")], cfg)
+
+    by_category = {row.category: _pulls(row) for row in rows}
+    assert by_category == {"Reactions": [(1001, 10.0)], "Equipment": [(1001, 2.0)]}
+
+
+def test_logistics_status_anywhere_else_uses_located_manual_stock_and_filters(monkeypatch):
+    cfg = ProductionConfig(distribution_source_location_id=None, home_location_id=None)
+    monkeypatch.setattr(storage, "load_category_locations", lambda: {"Reactions": 1002})
+    monkeypatch.setattr(storage, "load_category_location_options", lambda: {"Reactions": [1002]})
+    _stub_material_demand(monkeypatch)
+    monkeypatch.setattr(engine, "production_excluded_location_ids", lambda *a, **k: [6006])
+    monkeypatch.setattr(storage, "esi_stock_at_location", lambda type_id, location_id, **kwargs: 0.0)
+    monkeypatch.setattr(storage, "manual_stock_at_location",
+                        lambda type_id, location_id: {6001: 4.0, 6006: 9.0}.get(location_id, 0.0))
+    monkeypatch.setattr(storage, "manual_stock_at_location_bulk",
+                        lambda type_ids, location_id: {tid: {6001: 4.0, 6006: 9.0}.get(location_id, 0.0)
+                                                       for tid in type_ids})
+    calls = _stub_holders(monkeypatch, {}, {2: {0: 50.0, 6001: 4.0, 6006: 9.0}})
+
+    rows = engine.logistics_status([_build_job(category="Reactions")], cfg)
+
+    # Location 0 (unknown) and the excluded system's 6006 are no source.
+    assert _pulls(rows[0]) == [(6001, 4.0)]
+    assert calls[0][1]["exclude_location_ids"] == [6006]
+
+
+def test_logistics_status_reads_no_holders_when_nothing_is_missing(monkeypatch):
+    cfg = ProductionConfig(distribution_source_location_id=None, home_location_id=None)
+    monkeypatch.setattr(storage, "load_category_locations", lambda: {"Reactions": 1002})
+    monkeypatch.setattr(storage, "load_category_location_options", lambda: {"Reactions": [1002]})
+    _stub_material_demand(monkeypatch)
+    monkeypatch.setattr(storage, "esi_stock_at_location", lambda type_id, location_id, **kwargs: 50.0)
+    calls = _stub_holders(monkeypatch, {2: {9009: 99.0}})
+
+    rows = engine.logistics_status([_build_job(category="Reactions")], cfg)
+
+    assert rows[0].pull_from == [] and calls == []
+
+
 def test_logistics_status_volume_m3_is_missing_times_unit_volume(monkeypatch):
     cfg = ProductionConfig(distribution_source_location_id=None, home_location_id=None)
     monkeypatch.setattr(storage, "load_category_locations", lambda: {"Reactions": 1002})
@@ -4961,7 +5069,17 @@ def _stub_many_materials(monkeypatch, count):
 def _count_stock_queries(monkeypatch):
     """Replaces every stock reader with a counting fake: 2 units per type at every
     location, 1 manual unit. Returns the call counters."""
-    calls = {"esi_bulk": [], "manual_bulk": 0, "esi_single": 0, "manual_single": 0}
+    calls = {"esi_bulk": [], "manual_bulk": 0, "esi_single": 0, "manual_single": 0, "holders": []}
+
+    def holders_esi(type_ids, **kwargs):
+        calls["holders"].append((len(list(type_ids)), kwargs))
+        return {t: {} for t in type_ids}
+
+    def holders_manual(type_ids):
+        return {t: {} for t in type_ids}
+
+    monkeypatch.setattr(storage, "esi_stock_by_location_bulk", holders_esi)
+    monkeypatch.setattr(storage, "manual_stock_by_location_bulk", holders_manual)
 
     def esi_bulk(type_ids, location_id, **kwargs):
         calls["esi_bulk"].append((location_id, len(list(type_ids)), kwargs))
@@ -5026,6 +5144,8 @@ def test_logistics_status_stock_queries_do_not_grow_with_material_count(monkeypa
     assert all(n == 50 for _, n, _ in large["esi_bulk"])
     # 2 ESI + 1 manual per location = 3 > needed 10? no: 3 < 10, so still missing; hint resolved from stock
     assert all(r.available == 3.0 for r in rows_large)
+    # The "anywhere else" stop: one by-location read for every short material.
+    assert [n for n, _ in small["holders"]] == [5] and [n for n, _ in large["holders"]] == [50]
 
 
 def test_distribution_recommendations_stock_queries_do_not_grow_with_material_count(monkeypatch):
@@ -5056,6 +5176,10 @@ def test_logistics_and_distribution_bulk_reads_pass_every_filter(monkeypatch):
             assert kwargs == {
                 "exclude_intake_at_location_id": 8000, "owner_character_ids": [1], "owner_corporation_ids": [2],
                 "exclude_location_ids": [77], "exclude_hangar": sentinel_hangar}
+    assert logistics_calls["holders"]
+    for _, kwargs in logistics_calls["holders"]:
+        assert kwargs == {"owner_character_ids": [1], "owner_corporation_ids": [2],
+                          "exclude_location_ids": [77], "exclude_hangar": sentinel_hangar}
 
 
 def test_logistics_status_with_nothing_to_show_reads_no_stock(monkeypatch):

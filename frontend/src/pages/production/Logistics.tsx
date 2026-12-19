@@ -233,7 +233,9 @@ export default function Logistics() {
     {
       // One or more stops, in the order to move them: the warehouse, then
       // other category stations' surplus (largest first), then this
-      // category's former stations. Each line is the quantity to take
+      // category's former stations, then any other place that holds the
+      // item (another category's former station, an unassigned structure
+      // or office, largest first). Each line is the quantity to take
       // there, and later rows of the same item already see what earlier
       // rows claimed.
       header: 'Pull From', id: 'pull_from', size: 240,
