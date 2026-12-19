@@ -29,7 +29,7 @@ their names and moved here:
 | `docs/claude/caching.md` | Caching pattern | adding or changing a cache |
 | `docs/claude/scheduler.md` | Scheduler, Scheduler rework, SDE guards and the daily SDE check | `scheduler.py`, `esi_data/orchestrator.py`, `production/sde.py` |
 | `docs/claude/operations.md` | Server templates, Error log and data retention, Backup, Deploy, health and rollback | `deploy/`, `backup.py`, health routes |
-| `docs/claude/production.md` | Theoretical ceiling, Real SDE data, Assembled ships, Job-time skill bonus, Special orders, Formulas for the next reaction window, Max buildable, Structure rigs per job category, Manual tracking | `production/` |
+| `docs/claude/production.md` | Theoretical ceiling, Real SDE data, Assembled ships, Job-time skill bonus, Special orders, Formulas for the next reaction window, Max buildable, Logistics Pull From, Structure rigs per job category, Manual tracking | `production/` |
 | `docs/claude/doctrine.md` | Equivalent module variants, Max assemblable fits, Strategic reserve, Ready to list, Contract Market | `doctrine/`, `sde_equivalence.py` |
 | `docs/claude/refining-and-sorting.md` | Sorting paste, Mineral shopping lists (market depth, HiGHS hang) | `refining/`, `module_reprocessing/`, `mineral_supply_lp.py`, `sorting/` |
 

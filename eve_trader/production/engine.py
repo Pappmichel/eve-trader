@@ -2506,6 +2506,39 @@ def _stock_lookup(type_ids, exclude_intake_at_location_id: Optional[int] = None)
     return lookup
 
 
+def _stock_holders_lookup(type_ids):
+    """Returns `holders(type_id) -> list[int]`: every location that holds
+    stock of that type (ESI assets by resolved_location_id plus manual stock
+    with a known location), for the Logistics pull chain's last stop. One
+    by-location read per source for all of `type_ids`, on the first call
+    only (a lookup that is never called reads nothing). Same owner, excluded
+    system and excluded hangar filters as _stock_lookup. How much a holder
+    has is left to _stock_lookup, so the figures match the other stops."""
+    unique = list(dict.fromkeys(type_ids))
+    holders_of: dict[int, list[int]] = {}
+    loaded: list[bool] = []
+
+    def holders(type_id: int) -> list[int]:
+        if not loaded:
+            loaded.append(True)
+            char_ids, corp_ids = shared_production_owner_ids("assets")
+            excluded = set(production_excluded_location_ids() or ())
+            esi = storage.esi_stock_by_location_bulk(
+                unique, owner_character_ids=char_ids, owner_corporation_ids=corp_ids,
+                exclude_location_ids=sorted(excluded) or None,
+                exclude_hangar=production_excluded_hangar())
+            manual = storage.manual_stock_by_location_bulk(unique)
+            for tid in unique:
+                locations = {loc for loc, qty in esi.get(tid, {}).items() if qty > 0}
+                # Manual stock without a location (0) cannot be fetched from anywhere.
+                locations |= {loc for loc, qty in manual.get(tid, {}).items()
+                              if loc and qty > 0 and loc not in excluded}
+                holders_of[tid] = sorted(locations)
+        return holders_of.get(type_id, [])
+
+    return holders
+
+
 def _sell_order_qty_at_location(type_id: int, location_id: int) -> float:
     char_ids, corp_ids = shared_production_owner_ids("market_orders")
     return storage.sell_order_qty_at_location(
@@ -6677,13 +6710,19 @@ def _pull_from_chains(demand: dict[tuple[str, int], float],
                       stock_of,
                       warehouse_location_id: Optional[int],
                       orphaned_locations_by_category: dict[str, list[int]],
+                      holders_of=None,
                       ) -> dict[tuple[str, int], list[PullFromStop]]:
     """For each short (category, material), the places to take it from.
 
     Order per row: warehouse stock, then other category stations' surplus
-    (largest remaining first), then that category's former stations. Each
-    stop's quantity is the amount to move. The largest shortfall of a
-    material is filled first, and what it takes is gone for the next row."""
+    (largest remaining first), then that category's former stations, then
+    any other location that holds the material (`holders_of`, largest
+    first): another category's former station, a structure that was never
+    assigned, an office (user request 2026-12-19: 23 Gravimetric-FTL
+    Interlink Communicators sat at a former Large Ships station and the
+    Capital Ship row named no source). Each stop's quantity is the amount
+    to move. The largest shortfall of a material is filled first, and what
+    it takes is gone for the next row."""
     by_material: dict[int, list[tuple[str, float]]] = {}
     for (category, material_id), missing in missing_of.items():
         if missing > 0:
@@ -6743,6 +6782,22 @@ def _pull_from_chains(demand: dict[tuple[str, int], float],
                         break
                     orphan_left[(material_id, loc_id)] = take(loc_id, orphan_left[(material_id, loc_id)])
 
+            if need > 0 and holders_of is not None:
+                # Shares orphan_left: one category's former station is
+                # "anywhere else" for another, and its units go out once.
+                skip = set(category_locations.values()) | set(orphaned_locations_by_category.get(category, []))
+                if warehouse_location_id is not None:
+                    skip.add(warehouse_location_id)
+                elsewhere = [loc for loc in holders_of(material_id) if loc not in skip]
+                for loc_id in elsewhere:
+                    key = (material_id, loc_id)
+                    if key not in orphan_left:
+                        orphan_left[key] = stock_of(material_id, loc_id)
+                for loc_id in sorted(elsewhere, key=lambda loc: (-orphan_left[(material_id, loc)], loc)):
+                    if need <= 0:
+                        break
+                    orphan_left[(material_id, loc_id)] = take(loc_id, orphan_left[(material_id, loc_id)])
+
             chains[(category, material_id)] = stops
     return chains
 
@@ -6764,7 +6819,8 @@ def logistics_status(build_list: list[BuildJobEntry] | list[AssetPlanJob], cfg: 
     back to home_location_id), then other category stations' surplus
     (stock beyond that station's own demand, largest first), then the
     category's former stations (category_location_options, minus locations
-    still assigned to a category or used as the warehouse). Each stop's
+    still assigned to a category or used as the warehouse), then any other
+    location holding the material (_stock_holders_lookup). Each stop's
     quantity is what to take there, and the chain stops once missing is
     covered. Several rows short of the same material share one pile: the
     largest shortfall is filled first, same as distribution_recommendations.
@@ -6799,6 +6855,7 @@ def logistics_status(build_list: list[BuildJobEntry] | list[AssetPlanJob], cfg: 
     pull_of = _pull_from_chains(
         demand, missing_of, category_locations, stock_of,
         warehouse_location_id, orphaned_locations_by_category,
+        _stock_holders_lookup([material_id for (_category, material_id), missing in missing_of.items() if missing > 0]),
     )
 
     rows = []
