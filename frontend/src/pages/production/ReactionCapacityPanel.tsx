@@ -229,6 +229,16 @@ export function CapacityReasonBadge({ reason, iskGivenUp }: { reason?: string | 
       </Badge>
     )
   }
+  if (reason === 'formula_next_window') {
+    return (
+      <Badge
+        color="violet" variant="light"
+        title={`Bought now for the next window's jobs${iskGivenUp != null ? ` - formula cost ${isk(iskGivenUp)}` : ''}`}
+      >
+        formula (next window)
+      </Badge>
+    )
+  }
   if (reason === 'capacity') {
     return (
       <Badge color="orange" variant="light" title={iskGivenUp != null ? `ISK given up ${isk(iskGivenUp)}` : undefined}>

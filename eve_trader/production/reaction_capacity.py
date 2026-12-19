@@ -205,6 +205,9 @@ class RecipeAllocation:
     runs_per_job: float
     units: Mapping[int, float]
     formulas_to_buy: int
+    # Formulas the W2 preview's jobs need (ceil of its continuous job count),
+    # the same count _postprocess buys for (D11). 0 in the W2 preview itself.
+    formulas_needed_next_window: int = 0
 
 
 @dataclass(frozen=True)
@@ -1749,6 +1752,8 @@ def _finalize(
             runs_per_job=(n_runs / n_jobs) if n_jobs else 0.0,
             units=units,
             formulas_to_buy=new_f.get(recipe.key, 0),
+            formulas_needed_next_window=max(
+                0, int(math.ceil(float(raw.jobs2.get(recipe.key, 0.0)) - _TOL))),
         ))
 
     preview_recipes = []
@@ -2421,6 +2426,68 @@ def layer_input_demand_from_plan(
     return {m: q for m, q in consumed.items() if q > _EPS}
 
 
+def order_runs_from_plan(
+    layer: ReactionLayer,
+    window: ReactionWindow,
+    plan: ReactionPlan,
+    order_demand: Mapping[int, float],
+    order_ids: Optional[Mapping[int, set[str]]] = None,
+) -> tuple[dict[str, float], dict[str, set[str]]]:
+    """Special-order share of each W1 recipe's runs.
+
+    The solver pools order and stock-target demand, so its jobs carry no
+    order of their own. ``order_demand`` is the order pass's demand at the
+    reaction boundary. Orders come first (SPECIAL_ORDERS_INTEGRATION_PLAN.md
+    D4): stock on hand and incoming covers order demand before any built
+    unit counts, and the rest of the order's need is taken from the built
+    units, split over the recipes making the product by their output. A
+    recipe's order runs then pass the same share of its inputs down to the
+    reactions making them (composite -> intermediate). ``order_ids``
+    ({product: order ids} at the boundary) follows the same edges.
+
+    Returns ``({recipe_key: order runs (fractional)}, {recipe_key: order
+    ids})``; recipes without an order share are left out.
+    """
+    by_key = {r.key: r for r in layer.recipes}
+    allocs = [
+        (by_key[a.recipe_key], float(a.runs)) for a in plan.recipes
+        if a.recipe_key in by_key and a.runs > _EPS
+    ]
+    produced: dict[int, float] = {}
+    for recipe, runs in allocs:
+        out = float(recipe.outputs.get(recipe.product_type_id, 0.0))
+        produced[recipe.product_type_id] = produced.get(recipe.product_type_id, 0.0) + out * runs
+    ids: dict[int, set[str]] = {
+        int(p): set(v) for p, v in (order_ids or {}).items() if v}
+    order_runs: dict[str, float] = {}
+    # A reaction chain is a DAG a few levels deep; each pass settles one
+    # more level, so len(allocs) + 1 passes always reach the fixed point.
+    for _ in range(len(allocs) + 1):
+        need: dict[int, float] = {int(p): float(q) for p, q in order_demand.items() if q > _EPS}
+        for recipe, _runs in allocs:
+            share = order_runs.get(recipe.key, 0.0)
+            if share <= _EPS:
+                continue
+            for mid, per_run in recipe.inputs.items():
+                if mid in produced:
+                    need[mid] = need.get(mid, 0.0) + float(per_run) * share
+                    ids.setdefault(mid, set()).update(ids.get(recipe.product_type_id, set()))
+        new_runs: dict[str, float] = {}
+        for recipe, runs in allocs:
+            p = recipe.product_type_id
+            total = produced.get(p, 0.0)
+            if total <= _EPS:
+                continue
+            available = float(window.on_hand.get(p, 0.0)) + float(window.incoming1.get(p, 0.0))
+            from_jobs = min(total, max(0.0, need.get(p, 0.0) - available))
+            if from_jobs > _EPS:
+                new_runs[recipe.key] = runs * from_jobs / total
+        if new_runs == order_runs:
+            break
+        order_runs = new_runs
+    return order_runs, {key: set(ids.get(by_key[key].product_type_id, set())) for key in order_runs}
+
+
 def alchemy_build_runs_from_plan(
     layer: ReactionLayer,
     plan: ReactionPlan,
@@ -2489,7 +2556,10 @@ def apply_plan_to_build_buy(
             buy_totals[recipe.blueprint_type_id] = (
                 buy_totals.get(recipe.blueprint_type_id, 0.0) + float(alloc.formulas_to_buy)
             )
-            capacity_reason[recipe.blueprint_type_id] = "formula"
+            # "formula_next_window": the W1 jobs fit the owned formulas, the
+            # purchase is only for the W2 preview's jobs (D11).
+            capacity_reason[recipe.blueprint_type_id] = (
+                "formula" if alloc.jobs > recipe.owned_formulas else "formula_next_window")
             if recipe.formula_price is not None:
                 isk_given_up[recipe.blueprint_type_id] = (
                     float(recipe.formula_price) * float(alloc.formulas_to_buy)
@@ -2599,6 +2669,7 @@ def plan_payload(
             "runs": a.runs,
             "runs_per_job": a.runs_per_job,
             "formulas_to_buy": a.formulas_to_buy,
+            "formulas_needed_next_window": a.formulas_needed_next_window,
             "units": {str(k): v for k, v in a.units.items()},
         }
         for a in plan.recipes

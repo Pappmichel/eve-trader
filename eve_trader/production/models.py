@@ -150,6 +150,10 @@ class BuildJobEntry:
     reaction_runs_per_job: Optional[float] = None
     formulas_owned: Optional[int] = None
     formulas_needed: Optional[int] = None
+    # Capacity mode: formulas the next window's jobs need, and how many the
+    # Buy List buys for this recipe (D11 buys the next window's now).
+    formulas_needed_next_window: Optional[int] = None
+    formulas_to_buy: Optional[int] = None
     # C-J sell quote and profit per unit after cfg.market_fees (the same fee
     # rule as margin). None without a C-J sell quote or a unit cost.
     home_sell_price: Optional[float] = None
@@ -429,6 +433,10 @@ class AssetPlanJob:
     # the capacity solver sized this reaction job (None when switch off).
     formulas_owned: Optional[int] = None
     formulas_needed: Optional[int] = None
+    # Capacity mode: formulas the next window's jobs need, and how many the
+    # Buy List buys for this recipe (D11 buys the next window's now).
+    formulas_needed_next_window: Optional[int] = None
+    formulas_to_buy: Optional[int] = None
     # See BuildJobEntry: C-J sell quote and profit per unit after market fees
     # for the same item `margin` is computed on (engine.home_sell_and_profit).
     home_sell_price: Optional[float] = None

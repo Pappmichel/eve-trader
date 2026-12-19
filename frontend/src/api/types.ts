@@ -539,6 +539,10 @@ export interface BuildJobEntry {
   reaction_runs_per_job?: number | null
   formulas_owned?: number | null
   formulas_needed?: number | null
+  // Capacity mode: formulas the next window's jobs need, and how many the
+  // Buy List buys for this recipe (both windows, D11).
+  formulas_needed_next_window?: number | null
+  formulas_to_buy?: number | null
   /** Material multiplier the plan applied to this job's direct materials. */
   material_mult?: number | null
   /** C-J sell quote and profit per unit after market fees. */
@@ -566,6 +570,7 @@ export interface ReactionCapacityRecipeRow {
   runs: number
   runs_per_job: number
   formulas_to_buy: number
+  formulas_needed_next_window?: number
 }
 
 export interface ReactionCapacityBlock {
@@ -767,6 +772,10 @@ export interface AssetPlanJob {
   doctrine_ready_runs?: number
   formulas_owned?: number | null
   formulas_needed?: number | null
+  // Capacity mode: formulas the next window's jobs need, and how many the
+  // Buy List buys for this recipe (both windows, D11).
+  formulas_needed_next_window?: number | null
+  formulas_to_buy?: number | null
   /** Material multiplier the plan applied to this job's direct materials. */
   material_mult?: number | null
   /** C-J sell quote and profit per unit after market fees. */

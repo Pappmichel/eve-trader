@@ -10,6 +10,7 @@ import { HintCard } from '../../components/HintCard'
 import { StalePlanAlert } from './StalePlanAlert'
 import { PriceDataAlert } from './PriceDataAlert'
 import ReactionCapacityPanel from './ReactionCapacityPanel'
+import { formulasText } from './reactionFormulas'
 import { useAction } from '../../hooks/useAction'
 import { duration, isk, pct, qty } from '../../format'
 import { awaitingDeliveryTitle, blockedRunsTitle } from './assetPlanBlockers'
@@ -164,9 +165,7 @@ export default function AssetPlanList() {
             {row.activity === 'Reaction' && (row.formulas_owned != null || row.recipe_source != null) && (
               <Text size="xs" c="dimmed">
                 {row.recipe_source === 'alchemy' ? 'alchemy' : 'normal'}
-                {row.formulas_owned != null && row.formulas_needed != null
-                  ? ` · formulas ${row.formulas_owned}/${row.formulas_needed}`
-                  : ''}
+                {formulasText(row)}
               </Text>
             )}
           </Stack>

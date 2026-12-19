@@ -219,6 +219,28 @@ deliver" hint; marking `done` stays manual. Cached Build / Asset plans
 are kept but flagged `stale` when integrated demand changes (D9). Schema change is
 `ADD COLUMN IF NOT EXISTS` on the existing `docs/special_orders_schema.sql`.
 
+With reaction capacity on, the walk stops at reactions and the solver pools
+order and stock-target demand, so its jobs have no order of their own.
+`reaction_capacity.order_runs_from_plan` gives them the order's share
+(fixed 2026-12-19: Tengu subsystem order, "Orders only" showed no
+reactions): the order pass's demand at the reaction boundary, covered first
+by on-hand and incoming stock (orders first, D4), the rest taken from the
+built units, then passed down the solver's recipes (composite ->
+intermediate). Both lists use it: `special_order_runs` / `_ready_runs` /
+`_ids` on Asset-Optimized rows, `special_order_quantity` on Build List rows.
+Runs the solver queues for the next window stay with the stock targets.
+
+## Formulas for the next reaction window (2026-12-19)
+
+The Buy List buys formulas for the next window's jobs now
+(`REACTION_CAPACITY_PLAN.md` D11), so "formulas owned/needed" (this
+window's jobs only) did not explain it (live: Sylramic Fibers 20/4, buy 7
+for 27 next-window jobs). Reaction rows now also carry
+`formulas_needed_next_window` and `formulas_to_buy`, shown as "next window
+N · buy M", and a formula bought only for the next window has
+`capacity_reason` `formula_next_window`. The purchase rule itself is
+unchanged.
+
 ## Slot split adds up to exactly the ready runs (fixed 2026-12-05)
 
 The Asset-Optimized list's "Split Into" never asks for more runs than

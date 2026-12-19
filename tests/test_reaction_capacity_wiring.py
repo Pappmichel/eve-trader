@@ -876,3 +876,38 @@ def test_asset_plan_counts_job_output_before_the_window_as_ready(monkeypatch, re
         slots, per, at_max = job.recommended_slots, job.runs_per_slot, job.slots_at_runs_per_slot
         assert at_max * per + (slots - at_max) * (per - 1) == job.runs_ready_at_window
     assert sum(j.recommended_slots for j in rx) <= asset["reaction_capacity"]["slots_used"]
+
+
+@pg_helpers.postgres_required()
+def test_solver_reaction_jobs_carry_the_special_order_share(monkeypatch, reaction_bom, tenant):
+    # Live 2026-12-19: the solver pools order and stock-target demand, so its
+    # reaction jobs had no order share and "Orders only" showed no reactions.
+    # Component2 is only ordered; Component is ordered and a stock target.
+    stock_targets = [(1, "Component", 10, 0, 0)]
+    monkeypatch.setattr(engine, "_PlanContext", _fake_ctx(stock_targets))
+    monkeypatch.setattr(storage, "list_integrated_special_order_items", lambda: [
+        ("order-a", "Tengu", 1, "Component", 5.0),
+        ("order-a", "Tengu", 2, "Component2", 10.0),
+    ])
+    cfg = ProductionConfig(
+        component_overbuild=0.0, reaction_capacity_enabled=True,
+        reaction_cycle_days=13.0, reaction_slot_override=5,
+    )
+
+    asset = engine.plan_asset_optimized(cfg)
+    prod = engine.plan_production(cfg)
+
+    rx = {j.type_id: j for j in asset["jobs"] if j.activity == "Reaction"}
+    only_order = rx[11]
+    # 10 Component2 need 100 ReactionProd2 = 1 run (100/run); any further
+    # run the solver queues is for the next window, not the order.
+    assert only_order.special_order_runs == 1 <= only_order.job_runs
+    assert only_order.special_order_ready_runs == min(only_order.special_order_runs, only_order.runs_ready_now)
+    assert only_order.special_order_ids == ["order-a"]
+    shared = rx[10]
+    assert 0 < shared.special_order_runs < shared.job_runs
+    assert shared.special_order_ids == ["order-a"]
+
+    build = {e.type_id: e for e in prod["build_list"] if e.activity == "Reaction"}
+    assert build[11].special_order_quantity == pytest.approx(100.0)
+    assert 0 < build[10].special_order_quantity < build[10].quantity

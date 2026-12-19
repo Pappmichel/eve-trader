@@ -3510,6 +3510,8 @@ def _build_build_list(build_runs: dict[tuple[int, int, int], int], cost_memo: di
             reaction_runs_per_job=meta.get("reaction_runs_per_job"),
             formulas_owned=meta.get("formulas_owned"),
             formulas_needed=meta.get("formulas_needed"),
+            formulas_needed_next_window=meta.get("formulas_needed_next_window"),
+            formulas_to_buy=meta.get("formulas_to_buy"),
             job_category=job_category(product_type_id), job_cost=job_cost,
             invention_cost_per_unit=invention_per_unit,
             recipe_source="alchemy" if alchemy_entry is not None else None,
@@ -3639,6 +3641,14 @@ def _annotate_open_buy_orders(buy_list: list[BuyListEntry], cfg: ProductionConfi
         if entry.unit_price is not None:
             entry.total_price = entry.unit_price * entry.to_buy
     buy_list.sort(key=lambda e: e.total_price or 0, reverse=True)
+
+
+def _whole_order_runs(order_runs: float, runs: int) -> int:
+    """A solver recipe's fractional order share as whole runs, capped at the
+    job's runs (reaction_capacity.order_runs_from_plan)."""
+    if order_runs <= 1e-9 or runs <= 0:
+        return 0
+    return min(runs, int(math.ceil(order_runs - 1e-6)))
 
 
 def _annotate_special_order_quantities(buy_list: list[BuyListEntry], build_list: list[BuildJobEntry],
@@ -3898,6 +3908,9 @@ def plan_production(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
             selected_decryptors, t2_memo, manual_stock, stock_used, {},
             gross_demand, cost_indices=cost_indices, alchemy_memo=alchemy_memo,
             stop_at_reactions=True, reaction_demand=reaction_demand)
+        # The order pass's own reaction demand, before the stock targets add
+        # theirs: the solver pools both (order share: order_runs_from_plan).
+        order_reaction_demand = dict(reaction_demand)
         reaction_buffer: dict[int, float] = {}
         buy_totals, build_runs = _expand_all(
             target_seed, cfg, home, jita, manual_overrides, cost_memo,
@@ -3917,7 +3930,7 @@ def plan_production(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
         value_seed = dict(target_seed)
         for type_id, qty in order_seed.items():
             value_seed[type_id] = value_seed.get(type_id, 0.0) + qty
-        layer, _window, state, rplan = reaction_capacity.solve_cached(
+        layer, window, state, rplan = reaction_capacity.solve_cached(
             ctx, cfg, reaction_demand, cost_memo, chain_choice=chain_choice,
             cycle_demand=cycle_demand, buffer=reaction_buffer,
             value_per_unit=_reaction_unit_values(
@@ -3928,6 +3941,8 @@ def plan_production(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
         r_builds, r_buys, capacity_reason, isk_given_up, recipe_by_key = (
             reaction_capacity.apply_plan_to_build_buy(
                 layer, rplan, cost_memo=cost_memo, home=home, jita=jita, cfg=cfg))
+        reaction_order_runs, _reaction_order_ids = reaction_capacity.order_runs_from_plan(
+            layer, window, rplan, order_reaction_demand)
         for key, runs in r_builds.items():
             build_runs[key] = build_runs.get(key, 0) + runs
             recipe = recipe_by_key.get(key)
@@ -3939,7 +3954,12 @@ def plan_production(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
                 "reaction_runs_per_job": alloc.runs_per_job if alloc else None,
                 "formulas_owned": recipe.owned_formulas,
                 "formulas_needed": (alloc.jobs if alloc else None),
+                "formulas_needed_next_window": (alloc.formulas_needed_next_window if alloc else None),
+                "formulas_to_buy": (alloc.formulas_to_buy if alloc else None),
             }
+            order_share = _whole_order_runs(reaction_order_runs.get(recipe.key, 0.0), runs)
+            if order_share > 0:
+                order_runs[key] = order_runs.get(key, 0) + order_share
         for type_id, qty in r_buys.items():
             buy_totals[type_id] = buy_totals.get(type_id, 0.0) + qty
         # The walk records only the direct demand of a reaction product; what
@@ -5369,6 +5389,8 @@ def plan_asset_optimized(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
             if key[0] == 0:
                 top_level[type_id] = (runs, ready[key], units)
 
+    order_origins: dict[int, set[str]] = {}
+
     def _plan_passes(byproduct_stock: dict[int, float],
                      ready_first: Optional[Callable[["_ReadinessLedger", dict[int, Optional[float]]], None]] = None,
                      ) -> tuple[dict[int, AssetPlanJob], dict[int, tuple[int, int, float]],
@@ -5393,6 +5415,10 @@ def plan_asset_optimized(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
         order_jobs, order_top_level, order_requests = _run_rounds(
             order_seed_jobs, {}, set(), byproduct_stock, stock_used,
             stock_coverage_by_id, origins)
+        # Capacity mode: the reaction products the order walk reached, for
+        # the solver jobs' special_order_ids.
+        order_origins.clear()
+        order_origins.update(origins)
         target_buffered: set[int] = set()
         doctrine_jobs, doctrine_top_level, doctrine_requests = _run_rounds(
             doctrine_seed_jobs, base_runs, margin_excluded, byproduct_stock, stock_used,
@@ -5455,6 +5481,8 @@ def plan_asset_optimized(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
             selected_decryptors, t2_memo, manual_stock, collect_used, {},
             cost_indices=cost_indices, alchemy_memo=alchemy_memo,
             stop_at_reactions=True, reaction_demand=collect_demand)
+        # The order pass's own reaction demand (order_runs_from_plan).
+        order_reaction_demand = dict(collect_demand)
         collect_buffer: dict[int, float] = {}
         _expand_all(
             target_seed_collect, cfg, home, jita, manual_overrides, cost_memo,
@@ -5471,7 +5499,7 @@ def plan_asset_optimized(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
         value_seed = dict(target_seed_collect)
         for type_id, qty in order_seed.items():
             value_seed[type_id] = value_seed.get(type_id, 0.0) + qty
-        layer, _window, state, rplan = reaction_capacity.solve_cached(
+        layer, reaction_window, state, rplan = reaction_capacity.solve_cached(
             ctx, cfg, reaction_demand, cost_memo, chain_choice=chain_choice,
             cycle_demand=cycle_demand, buffer=collect_buffer,
             value_per_unit=_reaction_unit_values(
@@ -5600,6 +5628,10 @@ def plan_asset_optimized(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
                 ready_runs, slots, seconds_per_run, 0.0, max_runs=runs_per_job)
             job.days_to_complete_at_recommended_slots = job.runs_per_slot * seconds_per_run / 86400
 
+        # The solver pools order and stock-target demand; the order's share
+        # of each job (orders first, like the walk's passes) and its ids.
+        reaction_order_runs, reaction_order_ids = reaction_capacity.order_runs_from_plan(
+            layer, reaction_window, rplan, order_reaction_demand, order_origins)
         for index, (recipe, runs) in reaction_jobs.items():
             alloc = rplan.recipes[index]
             job_key = recipe.queued_product_type_id
@@ -5641,6 +5673,8 @@ def plan_asset_optimized(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
                     blockers=blockers,
                     formulas_owned=recipe.owned_formulas,
                     formulas_needed=alloc.jobs,
+                    formulas_needed_next_window=alloc.formulas_needed_next_window,
+                    formulas_to_buy=alloc.formulas_to_buy,
                     material_mult=material_mult,
                     runs_ready_at_window=at_window,
                     awaiting_delivery=awaiting,
@@ -5659,9 +5693,18 @@ def plan_asset_optimized(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
                 existing.blockers = _merge_asset_plan_blockers(existing.blockers, blockers)
                 existing.formulas_owned = recipe.owned_formulas
                 existing.formulas_needed = alloc.jobs
+                existing.formulas_needed_next_window = alloc.formulas_needed_next_window
+                existing.formulas_to_buy = alloc.formulas_to_buy
                 if existing.stock_coverage is None:
                     existing.stock_coverage = _reaction_coverage(recipe.product_type_id, final_coverage)
                 _set_reaction_split(existing, base_time * time_mult)
+            order_share = _whole_order_runs(reaction_order_runs.get(recipe.key, 0.0), runs)
+            if order_share > 0:
+                job = jobs[job_key]
+                job.special_order_runs += order_share
+                job.special_order_ready_runs += min(order_share, ready)
+                job.special_order_ids = list(
+                    set(job.special_order_ids) | reaction_order_ids.get(recipe.key, set()))
 
         if input_seed:
             # Manufacture / buy non-reaction inputs (fuel blocks, moon mats).
