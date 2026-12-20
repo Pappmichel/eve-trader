@@ -608,7 +608,7 @@ export const doctrineApi = {
   kindSyncTimes: () => get<T.EsiKindSyncTimes>('/api/doctrine/kind-sync-times'),
 
   syncAssets: () => post<{ characters: Record<string, unknown>; corporations: Record<string, unknown> }>('/api/doctrine/assets/sync'),
-  assetSyncTime: () => get<{ synced_at: string | null }>('/api/doctrine/assets/sync-time'),
+  assetSyncTime: () => get<{ synced_at: string | null; corp_synced_at: string | null }>('/api/doctrine/assets/sync-time'),
 
   status: (doctrineId?: string) =>
     get<{ doctrines: T.DoctrineStatus[] }>(`/api/doctrine/status${doctrineId ? `?doctrine_id=${doctrineId}` : ''}`),

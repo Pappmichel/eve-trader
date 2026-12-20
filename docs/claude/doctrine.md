@@ -96,6 +96,12 @@ container option: assembled ships cannot sit in a container. An owner with no as
 rows at all is unknown (`None`), not 0. Not an exclude hangar: assembled ships are
 never stock.
 
+The sidebar's Asset Sync shows a separate "Corp assets" time (newest corporation
+snapshot shared with Doctrine, `corp_synced_at` of `/api/doctrine/assets/sync-time`).
+ESI caches corp assets for an hour, so a corp hangar can be older than the
+newest character snapshot the Asset Sync time shows; a ship moved after that
+corp snapshot is not counted yet.
+
 ## Contract Market (Doctrine, GitHub issue #428)
 
 `doctrine/contract_market.py`, tab `/doctrine/contract-market`, tables

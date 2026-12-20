@@ -4491,10 +4491,11 @@ def newest_esi_freshness_attempt_at() -> tuple:
 
 def newest_esi_freshness_success_for_tool(
     tool_key: str, data_kinds: Optional[Iterable[str]] = None,
+    owner_type: Optional[str] = None,
 ) -> Optional[str]:
     """Newest data state (`data_as_of`, else `last_success_at`) over the
     (owner, kind) pairs shared with `tool_key`, optionally narrowed to
-    `data_kinds`.
+    `data_kinds` and to one `owner_type` ("character" | "corporation").
 
     A tool's "last ESI sync" readout: it moves no matter who fetched the
     data - the tool's own button, Sync all, the scheduler, or another tool
@@ -4504,13 +4505,19 @@ def newest_esi_freshness_success_for_tool(
     ever succeeded."""
     kinds = list(data_kinds) if data_kinds is not None else None
     kind_clause = " AND f.data_kind = ANY(?)" if kinds is not None else ""
+    owner_clause = " AND f.owner_type = ?" if owner_type is not None else ""
+    params: list = [tool_key]
+    if kinds is not None:
+        params.append(kinds)
+    if owner_type is not None:
+        params.append(owner_type)
     with connect() as conn:
         row = conn.execute(
             "SELECT MAX(COALESCE(f.data_as_of, f.last_success_at)) FROM esi_freshness f "
             "JOIN esi_sharing s ON s.tenant_id = f.tenant_id AND s.owner_type = f.owner_type "
             "AND s.owner_id = f.owner_id AND s.data_kind = f.data_kind "
-            f"WHERE s.tool_key = ?{kind_clause}",
-            (tool_key, *((kinds,) if kinds is not None else ())),
+            f"WHERE s.tool_key = ?{kind_clause}{owner_clause}",
+            tuple(params),
         ).fetchone()
     if row is None or row[0] is None:
         return None
@@ -7596,8 +7603,8 @@ def read_goonmetrics_avg_prices_since(region_id: int, type_ids: list[int], since
             f"WHERE region_id = ? AND type_id IN ({placeholders}) AND date >= ? ORDER BY type_id, date",
             (region_id, *type_ids, since_date),
         )
-        for type_id, date, avg_price in cur.fetchall():
-            out.setdefault(int(type_id), []).append((date, float(avg_price)))
+        for type_id, day, avg_price in cur.fetchall():
+            out.setdefault(int(type_id), []).append((day, float(avg_price)))
     return out
 
 
