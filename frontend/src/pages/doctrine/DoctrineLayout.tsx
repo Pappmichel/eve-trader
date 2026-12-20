@@ -172,6 +172,15 @@ export default function DoctrineLayout() {
             <div style={{ marginBottom: 'var(--mantine-spacing-xs)' }}>
               <EsiKindSyncTimes queryKey={['doctrine', 'kind-sync-times']}
                 queryFn={doctrineApi.kindSyncTimes} kinds={['assets']} />
+              {assetSyncTime?.corp_synced_at && (
+                <Group justify="space-between" wrap="nowrap" gap="xs" mt={2}>
+                  <Tooltip label="Newest corporation asset snapshot. ESI caches corp assets for an hour, so corp hangars (e.g. Ready to list) can be older than the characters' assets."
+                    multiline w={260} withArrow>
+                    <Text size="xs" c="dimmed">Corp assets</Text>
+                  </Tooltip>
+                  <Text size="xs" c="dimmed">{dateTime(assetSyncTime.corp_synced_at)}</Text>
+                </Group>
+              )}
             </div>
             <Tooltip label={syncAssets.tooltip} disabled={!syncAssets.tooltip} multiline w={280}>
               <Button size="xs" leftSection={<IconRefresh size={14} />} rightSection={syncAssets.tierIcon}

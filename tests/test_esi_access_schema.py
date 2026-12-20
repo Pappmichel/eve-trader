@@ -174,6 +174,13 @@ def test_newest_esi_freshness_success_for_tool_reads_only_shared_pairs(tenant_pa
         assert storage.newest_esi_freshness_success_for_tool("doctrine", ("assets",)).startswith("2026-09-01")
         assert storage.newest_esi_freshness_success_for_tool("doctrine", ("contracts",)).startswith("2026-09-05")
         assert storage.newest_esi_freshness_success_for_tool("doctrine", ("wallet",)) is None
+        # owner_type narrows to one owner kind (Doctrine's corp asset time).
+        assert storage.newest_esi_freshness_success_for_tool(
+            "production", owner_type="character").startswith("2026-09-01")
+        assert storage.newest_esi_freshness_success_for_tool(
+            "production", ("assets",), owner_type="corporation") is None
+        assert storage.newest_esi_freshness_success_for_tool(
+            "production", ("industry_jobs",), owner_type="corporation").startswith("2026-09-03")
     with storage.tenant_context(tenant_b):
         assert storage.newest_esi_freshness_success_for_tool("production") is None
 

@@ -68,7 +68,14 @@ def do_sync_assets() -> dict:
 
 
 def do_get_asset_sync_time() -> dict:
-    return {"synced_at": storage.newest_esi_freshness_success_for_tool("doctrine", ("assets",))}
+    # corp_synced_at: ESI caches corp assets for an hour, so a corp hangar
+    # (e.g. Ready to list) can be older than the newest character snapshot
+    # that synced_at shows.
+    return {
+        "synced_at": storage.newest_esi_freshness_success_for_tool("doctrine", ("assets",)),
+        "corp_synced_at": storage.newest_esi_freshness_success_for_tool(
+            "doctrine", ("assets",), owner_type="corporation"),
+    }
 
 
 # ------------------------------------------------------------------ doctrines
