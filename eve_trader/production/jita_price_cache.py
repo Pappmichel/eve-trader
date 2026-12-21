@@ -26,6 +26,7 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import threading
+import time
 from typing import Optional
 
 from .. import storage
@@ -46,6 +47,12 @@ _MAX_DOCTRINE_EXTRA_TYPES = 2000
 _lock = threading.Lock()
 _cache: dict[int, CurrentPrice] = {}
 _updated_at: Optional[str] = None
+# Quotes pricing.jita_prices had to read live because the snapshot does not
+# cover the type (ship margins, price searches: ~200 ESI calls per page load,
+# again after every ESI expiry). Same public data, so shared the same way, and
+# younger than the snapshot may be. {type_id: (monotonic expiry, quote)}
+_LIVE_PRICE_TTL_SECONDS = 3600.0
+_live: dict[int, tuple[float, CurrentPrice]] = {}
 # Last refresh's Doctrine-only addition (for tests / operator report).
 _last_doctrine_extra_count: int = 0
 _last_doctrine_extra_skipped: bool = False
@@ -96,12 +103,35 @@ def get_cached_prices(type_ids: list[int]) -> dict[int, CurrentPrice]:
     since jita_prices' own live fallback covers that case. A snapshot older
     than 24 h is not served either (the live fallback takes over); between
     twice the refresh interval and 24 h it is served and flagged through
-    stale_age_seconds()."""
+    stale_age_seconds(). Types outside the snapshot are answered from the
+    quotes remembered by remember_live_prices, if younger than an hour."""
     age = _age_seconds()
-    if age is not None and age > _MAX_AGE_SECONDS:
-        return {}
+    now = time.monotonic()
     with _lock:
-        return {tid: _cache[tid] for tid in type_ids if tid in _cache}
+        snapshot = _cache if age is None or age <= _MAX_AGE_SECONDS else {}
+        found = {tid: snapshot[tid] for tid in type_ids if tid in snapshot}
+        for tid in type_ids:
+            if tid not in found and tid in _live and _live[tid][0] > now:
+                found[tid] = _live[tid][1]
+        return found
+
+
+def remember_live_prices(prices: dict[int, CurrentPrice]) -> None:
+    """Keeps live-read ESI quotes for an hour. A type without any quote is not
+    kept: a failed read looks the same (see refresh_jita_price_cache)."""
+    now = time.monotonic()
+    with _lock:
+        for tid in [t for t, (expires, _quote) in _live.items() if expires <= now]:
+            del _live[tid]
+        for tid, quote in prices.items():
+            if quote.buy or quote.sell:
+                _live[tid] = (now + _LIVE_PRICE_TTL_SECONDS, quote)
+
+
+def clear_live_prices() -> None:
+    """For tests."""
+    with _lock:
+        _live.clear()
 
 
 def last_updated_at() -> Optional[str]:

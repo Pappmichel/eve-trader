@@ -362,3 +362,35 @@ def test_single_hub_quotes_are_plain_and_use_haul_cost(monkeypatch):
     assert not isinstance(quotes[1], pricing.HubQuote)
     assert pricing.reference_quote(quotes[1]) is quotes[1]
     assert buy_price(1, {}, quotes, 2.0, CFG) == 100.0 + 900.0 * 2.0
+
+
+def test_live_jita_quotes_are_remembered_for_types_outside_the_snapshot(monkeypatch):
+    calls = []
+
+    def bulk(self, region_id, type_ids, max_workers=10):
+        calls.append(sorted(type_ids))
+        return {t: OrderStats(10.0, 1, 9.0, 1) if t != 36 else OrderStats(None, 0, None, 0) for t in type_ids}
+
+    monkeypatch.setattr(ESIClient, "region_order_stats_bulk", bulk)
+    now = {"t": 1000.0}
+    monkeypatch.setattr(jita_price_cache.time, "monotonic", lambda: now["t"])
+    first = jita_prices([34, 35, 36], jita_price_cache.JITA_REGION_ID)
+    assert jita_prices([34, 35], jita_price_cache.JITA_REGION_ID) == {t: first[t] for t in (34, 35)}
+    assert calls == [[34, 35, 36]]
+    jita_prices([36], jita_price_cache.JITA_REGION_ID)  # no quote may mean a failed read: asked again
+    assert calls[1:] == [[36]]
+
+    jita_price_cache._cache[34] = CurrentPrice(type_id=34, updated="", buy=5.0, sell=5.5)
+    assert jita_price_cache.get_cached_prices([34])[34].sell == 5.5  # the snapshot wins
+
+    now["t"] += 3601
+    jita_prices([35], jita_price_cache.JITA_REGION_ID)
+    assert calls[2:] == [[35]]
+
+
+def test_another_hubs_quotes_are_never_remembered_as_jita(monkeypatch):
+    monkeypatch.setattr(ESIClient, "region_order_stats_bulk",
+                        lambda self, region_id, type_ids, max_workers=10:
+                        {t: OrderStats(10.0, 1, 9.0, 1) for t in type_ids})
+    jita_prices([34], 10000043)
+    assert jita_price_cache.get_cached_prices([34]) == {}

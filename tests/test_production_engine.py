@@ -4064,7 +4064,7 @@ def test_plan_production_invention_list_nets_off_owned_bpc_runs(monkeypatch, ten
     # 110 = FullyCoveredByOwnedBpc's blueprint_id (100 + type_id 10), owns
     # all 10 runs it needs; 120 = PartiallyCoveredByOwnedBpc's, owns 4 of 10.
     owned = {110: 10, 120: 4}
-    monkeypatch.setattr(storage, "available_blueprint_copies", lambda blueprint_id, loc, **kwargs: owned[blueprint_id])
+    monkeypatch.setattr(engine, "_available_blueprint_copies", lambda blueprint_id, loc, **kwargs: owned[blueprint_id])
 
     # 1x buffer isolates owned-BPC netting against the manufacturing
     # shortfall (the bug this test documents). The 4x stockpile-buffer
@@ -4117,7 +4117,7 @@ def test_plan_production_invention_stockpile_pct_counts_market_targets_too(monke
                          lambda type_id, blueprint_id, *a, **k: (1.0, 1.0, "None", fake_chosen(blueprint_id)))
     # 110 = MarketOnlyStockTarget's blueprint_id (100 + type_id 10), owns 10
     # of the 10 runs its Jita market target needs.
-    monkeypatch.setattr(storage, "available_blueprint_copies", lambda blueprint_id, loc, **kwargs: 10)
+    monkeypatch.setattr(engine, "_available_blueprint_copies", lambda blueprint_id, loc, **kwargs: 10)
 
     # 1x buffer: owned runs fully covering the Jita market target must still
     # show bpcs_needed=0. Default 4x would keep inventing a BPC buffer.
@@ -4158,7 +4158,7 @@ def test_plan_production_invention_stockpile_pct_uncapped_above_100(monkeypatch,
                          lambda type_id, blueprint_id, *a, **k: (1.0, 1.0, "None", fake_chosen(blueprint_id)))
     # 110 = OverInventedStockTarget's blueprint_id (100 + type_id 10), owns
     # 30 runs against a backup_stock target of only 10 - 3x over target.
-    monkeypatch.setattr(storage, "available_blueprint_copies", lambda blueprint_id, loc, **kwargs: 30)
+    monkeypatch.setattr(engine, "_available_blueprint_copies", lambda blueprint_id, loc, **kwargs: 30)
 
     # 1x buffer: the target is the 10 backup runs themselves.
     cfg = ProductionConfig(min_margin=0.0, bpc_inventory=1.0)
@@ -4199,7 +4199,7 @@ def test_plan_production_invention_stockpile_pct_owned_bpcs_not_zero_when_target
         )
     monkeypatch.setattr(engine, "_tech_ii_mods",
                          lambda type_id, blueprint_id, *a, **k: (1.0, 1.0, "None", fake_chosen(blueprint_id)))
-    monkeypatch.setattr(storage, "available_blueprint_copies", lambda blueprint_id, loc, **kwargs: 140)
+    monkeypatch.setattr(engine, "_available_blueprint_copies", lambda blueprint_id, loc, **kwargs: 140)
 
     cfg = ProductionConfig(min_margin=0.0)
     result = engine.plan_production(cfg)
@@ -4242,7 +4242,7 @@ def test_plan_production_invention_t2_bpc_owned_does_not_share_sibling_t2(monkey
     monkeypatch.setattr(engine, "_tech_ii_mods",
                          lambda type_id, blueprint_id, *a, **k: (1.0, 1.0, "None", fake_chosen(blueprint_id)))
     owned = {110: 507, 120: 12}
-    monkeypatch.setattr(storage, "available_blueprint_copies", lambda blueprint_id, loc, **kwargs: owned.get(blueprint_id, 0))
+    monkeypatch.setattr(engine, "_available_blueprint_copies", lambda blueprint_id, loc, **kwargs: owned.get(blueprint_id, 0))
 
     cfg = ProductionConfig(min_margin=0.0)
     result = engine.plan_production(cfg)
@@ -4277,7 +4277,7 @@ def test_plan_production_invention_buffer_applies_when_item_is_fully_stocked(mon
         )
     monkeypatch.setattr(engine, "_tech_ii_mods",
                          lambda type_id, blueprint_id, *a, **k: (1.0, 1.0, "None", fake_chosen(blueprint_id)))
-    monkeypatch.setattr(storage, "available_blueprint_copies", lambda blueprint_id, loc, **kwargs: 0)
+    monkeypatch.setattr(engine, "_available_blueprint_copies", lambda blueprint_id, loc, **kwargs: 0)
 
     cfg = ProductionConfig(min_margin=0.0, bpc_inventory=4.0)
     result = engine.plan_production(cfg)
@@ -4310,7 +4310,7 @@ def test_plan_special_order_invention_ignores_bpc_inventory_buffer(monkeypatch, 
         )
     monkeypatch.setattr(engine, "_tech_ii_mods",
                          lambda type_id, blueprint_id, *a, **k: (1.0, 1.0, "None", fake_chosen(blueprint_id)))
-    monkeypatch.setattr(storage, "available_blueprint_copies", lambda blueprint_id, loc, **kwargs: 0)
+    monkeypatch.setattr(engine, "_available_blueprint_copies", lambda blueprint_id, loc, **kwargs: 0)
 
     items = [(10, "OneOffT2", 10.0)]
     result = engine.plan_special_order(
@@ -5202,7 +5202,7 @@ def _patch_invention_need_row(monkeypatch, owned=0, probability=1.0, output_runs
         me=2, te=4, material_savings_per_run=0.0, net_cost_per_run=0.0,
     )
     monkeypatch.setattr(engine, "_tech_ii_mods", lambda *a, **k: (1.0, 1.0, "None", chosen))
-    monkeypatch.setattr(storage, "available_blueprint_copies", lambda *a, **k: owned)
+    monkeypatch.setattr(engine, "_available_blueprint_copies", lambda *a, **k: owned)
     monkeypatch.setattr(storage, "esi_expected_invention_successes", lambda *a, **k: invention_successes)
     return chosen
 

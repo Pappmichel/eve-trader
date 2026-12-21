@@ -42,7 +42,9 @@ slightly different shapes as new needs came up, not one uniform pattern:
  both in `storage.py`: `prefetch_recipes(ids)` (planner entry points: the
  structural material closure calls it once per BFS level; caches absence
  only for the ids asked for, so a row inserted later is still found) and
- `load_recipe_index()` (every recipe in four queries; sets
+ `load_recipe_index()` (every recipe, blueprint skill
+ and invention outcome in six queries; `get_blueprint_skills` and
+ `get_invention_recipe` answer from it too; sets
  `_recipe_index_complete`, after which an unknown key is answered
  "no recipe" without a query; loaded under one lock, reset by any
  `cache_clear`; readers read the flag *before* the dict). A new bulk
@@ -51,9 +53,36 @@ slightly different shapes as new needs came up, not one uniform pattern:
  daemon thread (`api/app.py` `_warm_sde_caches`, same
  `PYTEST_CURRENT_TEST` guard as the Asset Manager warm-up; failures are
  logged, startup never waits) under `DEFAULT_TENANT_ID`, and adds the type
- rows the recipes mention (~+18 MB RSS, ~0.2 s on a 53k-type SDE). Tests
+ and category rows the recipes mention (~+18 MB RSS, ~0.2 s on a 53k-type SDE). Tests
  never call it, so tests that insert SDE rows by hand after an earlier
  lookup keep working.
+
+- **Order books** (`ESIClient.region_orders_raw`, `structure_orders_raw`) are
+  kept until ESI's own `Expires` (about 5 minutes; at least 30 s, at most
+  10 minutes), because until then ESI answers with the same data. An expired
+  *structure* book is still served for up to 5 more minutes while one
+  background thread reads the new one, so a quoted C-J price can be about
+  10 minutes old. A caller that compares the tenant's own orders with the book
+  (undercut checks) passes `allow_stale=False`. A 403 is remembered per
+  character for 5 minutes. Expired region books are dropped once a minute.
+  Reads slower than 5 s and retried ESI errors are logged as
+  `ESI slow read` / `ESI HTTP <status>`, at most once a minute per route,
+  without ids.
+- **Live-read Jita quotes** (`production/jita_price_cache.remember_live_prices`):
+  a type outside the shared snapshot is read live once and remembered for an
+  hour, for every tenant. The snapshot wins; a type without a quote is not
+  remembered, because a failed read looks the same.
+
+**One query per item is the usual reason a list gets slow.** Production's
+planners, `market_status`, `stock_value`, the listing shortfall (Sorting) and
+`market_restock` run inside `engine.planner_reads()`: a memo for one run, never
+a TTL cache. Stock is prefetched for the known types; own and manual listings,
+manual stock per location, blueprint copies and running inventions are read as
+one whole-table `GROUP BY` on first use (`_PlannerReads.total`). A new per-type
+reader in these loops goes through that scope and needs a test that it returns
+the same figure as the single-id reader (`tests/test_planner_reads.py`). A page
+that needs the status of every doctrine calls `engine.doctrine_statuses`, which
+reads assets, contracts and prices once for all of them.
 
 Each shape exists for a reason specific to its own caller (see above) - when
 adding a new cache, match whichever of these three actually fits your

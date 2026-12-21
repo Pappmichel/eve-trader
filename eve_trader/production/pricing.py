@@ -154,7 +154,8 @@ def jita_prices(type_ids: list[int], hub_region_id: Optional[int] = None) -> dic
     2026-09-01: live-calling ESI for every priced material on every
     plan_production() run cost ~15s by itself. Only whichever type_ids
     aren't cached yet (e.g. a stock target added since the last refresh)
-    fall through to a live per-type fetch below, same as before.
+    fall through to a live per-type fetch below; the cache module remembers
+    those quotes for an hour.
 
     The hub is `hub_region_id` (default: ProductionConfig.hub_region_id, #222).
     The shared cache is a Jita-only cache and the Goonmetrics fallback uses
@@ -173,7 +174,10 @@ def jita_prices(type_ids: list[int], hub_region_id: Optional[int] = None) -> dic
         return result
     try:
         stats = ESIClient().region_order_stats_bulk(hub, missing)
-        result.update(_from_order_stats(stats, missing))
+        live = _from_order_stats(stats, missing)
+        if is_jita:
+            jita_price_cache.remember_live_prices(live)
+        result.update(live)
     except Exception:  # noqa: BLE001 - best-effort; Goonmetrics fallback is always safe
         if is_jita:
             result.update(_goonmetrics_prices(JITA_MARKET, missing))

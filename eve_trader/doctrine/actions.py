@@ -536,7 +536,7 @@ def do_get_doctrine_status(doctrine_id: Optional[str] = None) -> dict:
         if row is None:
             raise ActionError(f"Doctrine {doctrine_id} not found.")
         return {"doctrines": [asdict(engine.doctrine_status(row))]}
-    return {"doctrines": [asdict(engine.doctrine_status(row)) for row in storage.list_doctrines()]}
+    return {"doctrines": [asdict(s) for s in engine.doctrine_statuses(storage.list_doctrines())]}
 
 
 def _location_options(location_ids: Iterable[int]) -> list[dict]:

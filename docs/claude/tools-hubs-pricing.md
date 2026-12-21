@@ -132,7 +132,8 @@ hub_region_id`, `DoctrineConfig.hub_region_id`, `RefiningConfig.hub_region_id`,
 `StationTradingConfig.hub_region_id` (set together with `station_id` by its
 Settings page) and `ModuleReprocessingConfig.input_hub_region_id` (ore/mineral
 inputs; modules keep `purchase_region_id`). `production/jita_price_cache.py`
-is a Jita-only, cross-tenant cache (constant region, no config read), and the
+is a Jita-only, cross-tenant cache (constant region, no config read; types
+outside its snapshot are read live and remembered for an hour), and the
 Goonmetrics "jita" slug fallbacks apply only to a Jita hub - a non-Jita hub
 goes straight to live ESI and missing prices stay missing.
 

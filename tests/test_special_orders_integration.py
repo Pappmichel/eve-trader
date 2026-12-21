@@ -305,7 +305,7 @@ def _patch_invention(monkeypatch, owned=0):
         me=2, te=4, material_savings_per_run=0.0, net_cost_per_run=0.0,
     )
     monkeypatch.setattr(engine, "_tech_ii_mods", lambda *a, **k: (1.0, 1.0, "None", chosen))
-    monkeypatch.setattr(storage, "available_blueprint_copies", lambda *a, **k: owned)
+    monkeypatch.setattr(engine, "_available_blueprint_copies", lambda *a, **k: owned)
     monkeypatch.setattr(storage, "manual_bpc_runs", lambda *a, **k: 0)
     monkeypatch.setattr(storage, "esi_expected_invention_successes", lambda *a, **k: 0.0)
     monkeypatch.setattr(engine, "_merge_invention_inputs_into_buy_totals", lambda *a, **k: None)

@@ -131,7 +131,7 @@ def check_undercut_pooled(sellers: list[tuple[int, str]], client: ESIClient,
     last_error: Optional[ESIError] = None
     for role in candidates:
         try:
-            all_orders = client.structure_orders_raw(cfg.structure_id, auth_role=role)
+            all_orders = client.structure_orders_raw(cfg.structure_id, auth_role=role, allow_stale=False)
             last_error = None
             break
         except ESIError as e:

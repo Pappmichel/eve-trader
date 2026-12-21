@@ -140,6 +140,16 @@ def _reset_wealth_cache():
 
 
 @pytest.fixture(autouse=True)
+def _reset_live_jita_prices():
+    """jita_price_cache remembers live-read quotes for an hour; one test's
+    mocked quote must not answer the next test's lookup."""
+    from eve_trader.production import jita_price_cache
+    jita_price_cache.clear_live_prices()
+    yield
+    jita_price_cache.clear_live_prices()
+
+
+@pytest.fixture(autouse=True)
 def _reset_shortlist_trends_cache():
     """actions.do_shortlist_trends caches per tenant; tests that monkeypatch
     storage must not get an earlier test's result back."""
