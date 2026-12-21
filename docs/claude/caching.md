@@ -32,6 +32,10 @@ slightly different shapes as new needs came up, not one uniform pattern:
   keeps a small dict (cap 8, other days dropped on insert) behind a lock that
   guards only the dict, plus one lock per key, so a slow network call blocks
   only callers with the same key; a failed estimate is never cached.
+- `production/reaction_capacity.py`'s solution cache (`_solve_shared`) is keyed
+  by the **full content** of the solver's input, so it needs neither TTL nor
+  invalidation and is safe across tenants (cap 8, same two-level locking as
+  above; callers get a copy; failed or time-limited results are not kept).
 - Per-id SDE lookups (`get_sde_type`, `get_type_materials`, and the recipe
  getters `get_blueprint_for_product` / `get_blueprint_materials` /
  `get_blueprint_time` / `find_invention_recipe_candidates_by_product_type_id`)

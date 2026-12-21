@@ -150,6 +150,16 @@ def _reset_live_jita_prices():
 
 
 @pytest.fixture(autouse=True)
+def _reset_reaction_solution_cache():
+    """reaction_capacity shares solutions by input content; a test that
+    patches the solver must not get an earlier test's plan back."""
+    from eve_trader.production import reaction_capacity
+    reaction_capacity.clear_solution_cache()
+    yield
+    reaction_capacity.clear_solution_cache()
+
+
+@pytest.fixture(autouse=True)
 def _reset_shortlist_trends_cache():
     """actions.do_shortlist_trends caches per tenant; tests that monkeypatch
     storage must not get an earlier test's result back."""
