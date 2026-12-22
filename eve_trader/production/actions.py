@@ -5,6 +5,7 @@ layer).
 """
 from __future__ import annotations
 
+import logging
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -38,6 +39,8 @@ from .models import (
     BuildCandidate, ManualBlueprintCopyCostRow, ManualBlueprintMeTeOverrideRow, OwnedBlueprintRow, ShipMarginRow,
     SpecialOrder, UnlistedStockRow,
 )
+
+log = logging.getLogger("eve_trader.production.actions")
 
 # Capacity fields whose real change marks cached plans stale (phase 4).
 # Compared against live cfg before save_tenant_config_overrides mutates it —
@@ -1680,15 +1683,25 @@ def do_unlisted_stock(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
     structure_stats_by_item = {}
     home_book_slow = False
     if unlisted:
-        first_role = characters[0][0]
-        try:
-            structure_stats_by_item = client.structure_order_stats_bulk(
-                cfg.home_location_id, [type_id for type_id, _name, _qty in unlisted], auth_role=first_role,
-                max_wait=pricing.BOOK_WAIT_SECONDS)
-        except ESIBookSlow:
-            home_book_slow = True  # listed volume stays unknown; the check itself does not need the book
-        except ESIError:
-            pass
+        # Reading the book needs a character with "Structure market book"
+        # ticked and docking access, which only ESI can tell: try each, like
+        # pricing.home_prices. The first producer character alone (until
+        # 2026-12-22) left Listed Qty empty whenever it lacked the scope.
+        book_roles = [role for role, _id, _name in
+                      esi_sync.list_capability_characters("structure_market_book")]
+        for role in book_roles or [characters[0][0]]:
+            try:
+                structure_stats_by_item = client.structure_order_stats_bulk(
+                    cfg.home_location_id, [type_id for type_id, _name, _qty in unlisted], auth_role=role,
+                    max_wait=pricing.BOOK_WAIT_SECONDS)
+                break
+            except ESIBookSlow:
+                home_book_slow = True  # listed volume stays unknown; the check itself does not need the book
+                break
+            except ESIError:
+                continue
+        else:
+            log.warning("Unlisted Stock: no character could read the home order book; Listed Qty stays empty")
 
     # One _PlanContext for every unlisted row, not one per row. Each
     # item_margin_detail call used to rebuild stock_targets/manual
