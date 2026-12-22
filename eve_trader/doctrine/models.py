@@ -289,3 +289,5 @@ class DoctrineStatus:
     contract_rollup: str            # ampel
     stockpile_rollup: str           # ampel
     fittings: list[FittingStatus] = field(default_factory=list)
+    # Prices are Goonmetrics quotes, ESI's C-J book took too long this time.
+    home_book_slow: bool = False

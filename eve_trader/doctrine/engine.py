@@ -10,11 +10,11 @@ import logging
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Iterable, Optional
 
 from .. import hubs, storage
 from ..config import TRADING_CONFIG
-from ..esi_client import ESIClient, ESIError, OrderStats
+from ..esi_client import ESIBookSlow, ESIClient, ESIError, OrderStats
 from ..esi_data.access import read_esi
 from . import buyer_sources, equivalents, parser, ready_to_list, reserve, validation
 from .config import DOCTRINE_CONFIG, DoctrineConfig
@@ -36,6 +36,7 @@ log = logging.getLogger("eve_trader.doctrine.engine")
 # stateless price/cost computation is imported - no shared mutable state or
 # tables, so this doesn't reintroduce the kind of coupling that policy was
 # actually protecting against.
+from ..goonmetrics_client import CurrentPrice
 from ..production.config import PRODUCTION_CONFIG
 from ..production import pricing as production_pricing
 from ..production.engine import _PlanContext, _haul_volume, classify_activity, unit_cost_detail
@@ -402,12 +403,15 @@ def _stockpile_rows(doctrine_id: Optional[str], cfg: DoctrineConfig,
                     pooled_contracts: Optional[dict[str, tuple[int, int]]],
                     location_id: Optional[int] = None,
                     candidates: Optional[list[_Candidate]] = None,
+                    shared: Optional["_StatusInputs"] = None,
                     ) -> tuple[list[StockpileRow], bool, dict[int, float]]:
     """stockpile_rows_for_doctrine plus the raw stock it read, so callers
     that also need unallocated stock (Max assemblable) do not read twice.
     `candidates` is the tenant-wide load_match_candidates() result when the
-    caller already has it (doctrine_status), so it is not loaded again."""
-    asset_rows = read_esi("assets", "doctrine")
+    caller already has it (doctrine_status), so it is not loaded again.
+    `shared`: the pass-wide reads of doctrine_statuses (asset rows and the
+    stock counted from them)."""
+    asset_rows = read_esi("assets", "doctrine") if shared is None else shared.asset_rows
     assets_available = bool(asset_rows)
 
     if candidates is None:
@@ -441,8 +445,11 @@ def _stockpile_rows(doctrine_id: Optional[str], cfg: DoctrineConfig,
 
     lookup = equivalents_of(cfg)
     type_ids = _with_equivalents({t for _fid, soll in ordered_soll for t in soll}, lookup)
-    available_by_type = stockpile_available(asset_rows, type_ids, cfg, location_id=location_id)
-    reserve_stock = reserve.stock_by_type(asset_rows, type_ids, cfg)
+    if shared is not None and location_id is None:
+        available_by_type, reserve_stock = shared.stock_of(type_ids)
+    else:
+        available_by_type = stockpile_available(asset_rows, type_ids, cfg, location_id=location_id)
+        reserve_stock = reserve.stock_by_type(asset_rows, type_ids, cfg)
     sde_by_id = storage.get_sde_types_bulk(list(type_ids))
     allocation, variants_used = validation.allocate_stockpile_with_equivalents(
         ordered_soll, available_by_type, lookup)
@@ -745,8 +752,9 @@ def _shopping_list(doctrine_id: Optional[str],
     # Build-cost material quotes need one real region; ALL_HUBS must never
     # reach an ESI region call as 0 (the per-item best hub comes from
     # hubs.hub_pricing below instead).
-    ctx = _PlanContext(PRODUCTION_CONFIG, extra_type_ids=type_ids,
-                       hub_region_id=(next(iter(hubs.TRADE_HUBS)) if all_hubs else cfg.hub_region_id))
+    with production_pricing.limited_book_wait():
+        ctx = _PlanContext(PRODUCTION_CONFIG, extra_type_ids=type_ids,
+                           hub_region_id=(next(iter(hubs.TRADE_HUBS)) if all_hubs else cfg.hub_region_id))
     cost_memo: dict[int, Optional[float]] = {}
     t2_memo: dict[int, tuple[float, float, Optional[str]]] = {}
 
@@ -770,6 +778,7 @@ def _shopping_list(doctrine_id: Optional[str],
         hub_prices = hubs.HubPricing()
     jita_stats = hub_prices.stats
     home_stats: dict[int, OrderStats] = {}
+    book_slow = getattr(ctx, "home_book_slow", False)
     # Group 3 ("structure_market_book"), not a "seller:" prefix scan
     # (docs/ESI_ACCESS_PLAN.md Known gap 4 - this call site was missed when
     # the rest of Doctrine moved to sharing/capability lookups, confirmed
@@ -791,7 +800,11 @@ def _shopping_list(doctrine_id: Optional[str],
         for structure_id in structure_ids:
             for role, _character_id, _name in capable:
                 try:
-                    stats = esi.structure_order_stats_bulk(structure_id, type_ids, auth_role=role)
+                    stats = esi.structure_order_stats_bulk(
+                        structure_id, type_ids, auth_role=role, max_wait=production_pricing.BOOK_WAIT_SECONDS)
+                except ESIBookSlow:
+                    book_slow = True  # C-J listings stay unverified, Goonmetrics is trusted
+                    break
                 except ESIError:
                     continue  # no docking access for this one - try the next
                 for type_id, st in stats.items():
@@ -862,7 +875,11 @@ def _shopping_list(doctrine_id: Optional[str],
             buy_type_name=_type_name(best["type_id"]) if swapped else None,
             reserve_on_hand=row.reserve_on_hand,
         ))
-    return result, (buyer.warnings if buyer is not None else [])
+    warnings = list(buyer.warnings) if buyer is not None else []
+    if book_slow:
+        warnings.append("ESI's C-J order book took too long, so C-J prices are Goonmetrics quotes "
+                        "this time. Reload in a minute for the order-book prices.")
+    return result, warnings
 
 
 def _type_name(type_id: int) -> str:
@@ -993,16 +1010,72 @@ def fitting_status(fitting: Fitting, cfg: DoctrineConfig = DOCTRINE_CONFIG,
                           assemblable_bottleneck=assemblable_bottleneck, ready_to_list=ready_count)
 
 
-def doctrine_status(doctrine_row: tuple, cfg: DoctrineConfig = DOCTRINE_CONFIG) -> DoctrineStatus:
+class _StatusInputs:
+    """The tenant-wide reads behind doctrine_status, made once for a whole
+    list of doctrines (doctrine_statuses): active fittings, contract pool,
+    asset rows, Ready-to-list counts and home prices. Per doctrine they cost
+    most of the overview's time (2026-12-21: 11 doctrines, every asset row
+    read 22 times and the C-J book asked for 11 times)."""
+
+    def __init__(self, cfg: DoctrineConfig):
+        self.candidates = load_match_candidates()
+        self.candidate_by_id = {c.fitting.fitting_id: c for c in self.candidates}
+        self.pooled_contracts = pooled_contract_counts(self.candidates)
+        self.asset_rows = read_esi("assets", "doctrine")
+        self.ready_counts = ready_to_list.counts(cfg, self.candidates, asset_rows=self.asset_rows)
+        self._cfg = cfg
+        self._fitting_types = {c.fitting.hull_type_id for c in self.candidates} | {
+            item.type_id for c in self.candidates for item in c.items}
+        self._stock: Optional[tuple[dict[int, float], dict[int, float]]] = None
+        self._home: dict[int, CurrentPrice] = {}
+        self._priced: set[int] = set()
+        self.home_book_slow = False
+
+    def stock_of(self, type_ids: set[int]) -> tuple[dict[int, float], dict[int, float]]:
+        """(stockpile stock, strategic-reserve stock) for `type_ids`, which
+        must belong to active fittings (equivalents included). Both are plain
+        sums per type, so they are counted once for every fitting and a
+        doctrine takes its part."""
+        if self._stock is None:
+            every = _with_equivalents(self._fitting_types, equivalents_of(self._cfg))
+            self._stock = (stockpile_available(self.asset_rows, every, self._cfg),
+                           reserve.stock_by_type(self.asset_rows, every, self._cfg))
+        available, in_reserve = self._stock
+        return ({t: available.get(t, 0.0) for t in type_ids},
+                {t: in_reserve[t] for t in type_ids if t in in_reserve})
+
+    def home_prices(self, type_ids: set[int]) -> dict[int, CurrentPrice]:
+        """Home quotes covering at least `type_ids`. The first call prices
+        every active fitting's items as well, so the other doctrines of the
+        same pass need no further call."""
+        if not type_ids <= self._priced:
+            wanted = (type_ids | self._fitting_types) - self._priced
+            quotes = production_pricing.home_prices(PRODUCTION_CONFIG, list(wanted))
+            self.home_book_slow = self.home_book_slow or getattr(quotes, "book_slow", False)
+            self._home.update(quotes)
+            self._priced |= wanted
+        return self._home
+
+
+def doctrine_statuses(doctrine_rows: Iterable[tuple],
+                      cfg: DoctrineConfig = DOCTRINE_CONFIG) -> list[DoctrineStatus]:
+    """doctrine_status for several doctrines, sharing one set of reads."""
+    doctrine_rows = list(doctrine_rows)
+    if not doctrine_rows:
+        return []
+    shared = _StatusInputs(cfg)
+    return [doctrine_status(row, cfg, shared=shared) for row in doctrine_rows]
+
+
+def doctrine_status(doctrine_row: tuple, cfg: DoctrineConfig = DOCTRINE_CONFIG,
+                    shared: Optional[_StatusInputs] = None) -> DoctrineStatus:
     doctrine = doctrine_from_row(doctrine_row)
     fitting_rows = storage.list_fittings_for_doctrine(doctrine.doctrine_id)
-    # Shared active-contract pool, computed once tenant-wide for this pass.
-    candidates = load_match_candidates()
-    pooled_contracts = pooled_contract_counts(candidates)
+    shared = shared or _StatusInputs(cfg)
+    candidates, candidate_by_id = shared.candidates, shared.candidate_by_id
+    pooled_contracts, ready_counts = shared.pooled_contracts, shared.ready_counts
     stockpile_rows, assets_available, available_by_type = _stockpile_rows(
-        doctrine.doctrine_id, cfg, pooled_contracts, candidates=candidates)
-    candidate_by_id = {c.fitting.fitting_id: c for c in candidates}
-    ready_counts = ready_to_list.counts(cfg, candidates)
+        doctrine.doctrine_id, cfg, pooled_contracts, candidates=candidates, shared=shared)
 
     # Fetched once for every fitting's multibuy_cost below, not per-fitting -
     # matches this function's existing stockpile_rows-computed-once
@@ -1025,7 +1098,7 @@ def doctrine_status(doctrine_row: tuple, cfg: DoctrineConfig = DOCTRINE_CONFIG) 
             type_ids.update(item.type_id for item in candidate.items)
         else:
             type_ids.update(row[2] for row in missing_items.get(fitting.fitting_id, []))
-    home = production_pricing.home_prices(PRODUCTION_CONFIG, list(type_ids))
+    home = shared.home_prices(type_ids)
 
     statuses = []
     for row in fitting_rows:
@@ -1044,4 +1117,5 @@ def doctrine_status(doctrine_row: tuple, cfg: DoctrineConfig = DOCTRINE_CONFIG) 
     overall = validation.worst_ampel([contract_rollup, stockpile_rollup])
 
     return DoctrineStatus(doctrine_id=doctrine.doctrine_id, doctrine_name=doctrine.name, overall=overall,
-                           contract_rollup=contract_rollup, stockpile_rollup=stockpile_rollup, fittings=statuses)
+                           contract_rollup=contract_rollup, stockpile_rollup=stockpile_rollup, fittings=statuses,
+                           home_book_slow=shared.home_book_slow)

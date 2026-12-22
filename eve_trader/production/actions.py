@@ -16,7 +16,7 @@ from .. import storage, tenant_scope
 from ..actions import ActionError
 from ..auth import InvalidRoleKey, TokenManager, validate_role_key_for_tool
 from ..config import ConfigError, OAUTH_CONFIG, save_tenant_config_overrides
-from ..esi_client import ESIClient, ESIError
+from ..esi_client import ESIBookSlow, ESIClient, ESIError
 from ..paste_parser import resolve_paste
 from . import dynamic_targets, esi_sync, facility_tax, invention, jobs, order_integrity, pricing, sde
 from .engine import production_excluded_hangar, production_excluded_location_ids
@@ -948,7 +948,8 @@ def do_refresh_production(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
         raise ActionError("SDE cache is empty. Run 'Refresh SDE' first.")
     if not storage.load_stock_targets() and not storage.list_integrated_special_order_items():
         raise ActionError("No stock targets configured.")
-    plan = plan_production(cfg)
+    with pricing.limited_book_wait():
+        plan = plan_production(cfg)
     if plan.get("prices_available") is False:
         raise ActionError(
             "Market quotes are unavailable right now; keeping the last good plan. "
@@ -970,7 +971,8 @@ def do_refresh_asset_plan(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
         raise ActionError("SDE cache is empty. Run 'Refresh SDE' first.")
     if not storage.load_stock_targets() and not storage.list_integrated_special_order_items():
         raise ActionError("No stock targets configured.")
-    plan = plan_asset_optimized(cfg)
+    with pricing.limited_book_wait():
+        plan = plan_asset_optimized(cfg)
     if plan.get("prices_available") is False:
         raise ActionError(
             "Market quotes are unavailable right now; keeping the last good plan. "
@@ -1564,7 +1566,7 @@ def do_unlisted_stock_job(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
     """Worker body of the background job: do_unlisted_stock with the row
     dataclasses turned into plain dicts, since the result is stored as JSONB."""
     result = do_unlisted_stock(cfg)
-    return {"rows": [asdict(r) for r in result["rows"]]}
+    return {"rows": [asdict(r) for r in result["rows"]], "home_book_slow": result["home_book_slow"]}
 
 
 def do_unlisted_stock(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
@@ -1676,11 +1678,15 @@ def do_unlisted_stock(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
     # degrades to None rather than blocking the whole page (matches this
     # function's existing per-character ESIError tolerance above).
     structure_stats_by_item = {}
+    home_book_slow = False
     if unlisted:
         first_role = characters[0][0]
         try:
             structure_stats_by_item = client.structure_order_stats_bulk(
-                cfg.home_location_id, [type_id for type_id, _name, _qty in unlisted], auth_role=first_role)
+                cfg.home_location_id, [type_id for type_id, _name, _qty in unlisted], auth_role=first_role,
+                max_wait=pricing.BOOK_WAIT_SECONDS)
+        except ESIBookSlow:
+            home_book_slow = True  # listed volume stays unknown; the check itself does not need the book
         except ESIError:
             pass
 
@@ -1703,7 +1709,9 @@ def do_unlisted_stock(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
     t2_memo: dict[int, tuple[float, float, str | None]] = {}
     if unlisted:
         try:
-            ctx = _PlanContext(cfg, extra_type_ids=[type_id for type_id, _name, _qty in unlisted])
+            with pricing.limited_book_wait():
+                ctx = _PlanContext(cfg, extra_type_ids=[type_id for type_id, _name, _qty in unlisted])
+            home_book_slow = home_book_slow or getattr(ctx, "home_book_slow", False)
         except (ESIError, requests.RequestException):
             ctx = None
 
@@ -1737,7 +1745,7 @@ def do_unlisted_stock(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
                                       doctrine_names=need["doctrines"] if need else [],
                                       production_needed=production_needs.get(type_id)))
     rows.sort(key=lambda r: r.stock_quantity, reverse=True)
-    return {"rows": rows}
+    return {"rows": rows, "home_book_slow": home_book_slow}
 
 
 def do_list_current_jobs() -> dict:

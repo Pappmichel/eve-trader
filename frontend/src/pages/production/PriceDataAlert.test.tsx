@@ -46,6 +46,11 @@ describe('PriceDataAlert', () => {
     expect(screen.getByText(/about 4 hours ago/i)).toBeInTheDocument()
   })
 
+  it('says when C-J prices came from Goonmetrics because the book was slow', () => {
+    wrap(<PriceDataAlert flags={{ home_book_slow: true }} />)
+    expect(screen.getByText(/C-J prices from Goonmetrics/i)).toBeInTheDocument()
+  })
+
   it('shows a red alert when market quotes are unavailable', () => {
     wrap(<PriceDataAlert flags={{ prices_available: false }} />)
     expect(screen.getByText(/Market quotes are unavailable/i)).toBeInTheDocument()

@@ -18,14 +18,16 @@ Phase 3 adds ``build_layer`` / ``build_window`` (from a plan context) and
 """
 from __future__ import annotations
 
+import copy
 import math
+import threading
 import warnings
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
-from scipy.optimize import OptimizeWarning, linprog
+from scipy.optimize import OptimizeResult, OptimizeWarning, linprog
 
 from .. import storage
 from . import jobs as jobs_mod
@@ -43,14 +45,10 @@ _MIP_TIME_LIMIT_SECONDS = 10.0
 # slack is repeated with those fixed and priced at 0 (``solve``).
 _MIP_REL_GAP = 1e-4
 _MIP_ABS_GAP = 100_000.0
-# The buffer solve's objective is dominated by the value of the open buffer
-# (tens of millions of units), so 1e-4 of it is already about a tenth of one
-# slot's value. Since the buffer is valued in W2 too (D9), proving 1e-4 hit
-# the time limit on 50-recipe, 198-slot synthetic layers although the
-# incumbent was optimal after about a second. Measured on 13 such layers
-# (2026-12-18): 3e-4 took up to 5.2 s, 5e-4 up to 2.5 s and lost at most
-# 0.27 of one slot's buffer value, 1e-3 lost up to 0.54.
-_BUFFER_MIP_REL_GAP = 5e-4
+# Largest upper bound put on an integer column (``_job_bounds``).
+_MAX_INTEGER_BOUND = 1e6
+# Money unit of the scaled buffer solve (``_scaled_milp``): 1 M ISK.
+_SCALED_ISK = 1e6
 # HiGHS accepts an integer job count up to 1e-6 off a whole number, so runs can
 # sit that share of a job above fit x jobs (seen on production: 12.000000783
 # jobs, 2664.00017 runs at fit 222). Excess up to this many jobs is solver
@@ -807,6 +805,150 @@ def _material_ids(layer: ReactionLayer, window: ReactionWindow) -> list[int]:
     return sorted(ids)
 
 
+def _useful_run_caps(
+    layer: ReactionLayer,
+    window: ReactionWindow,
+    keep_cap: Mapping[int, float],
+    buy1_cap: Mapping[int, Optional[float]],
+) -> dict[str, tuple[float, float]]:
+    """Most (W1, W2) runs of each recipe that can still be of use.
+
+    Output beyond demand of both windows, the carry credit and what the
+    consuming recipes can use at most only costs inputs and fees, so some
+    optimal plan stays within these caps: they cut nothing off. W1 runs are
+    also limited by inputs on hand plus what may be bought. Slots are not
+    used here (Manual Build may exceed them). ``inf`` = no cap (a recipe
+    loop). ``recipe_floor`` runs are forced, so a cap never goes below them.
+    """
+    consumers: dict[int, list[tuple[ReactionRecipe, float]]] = {}
+    for recipe in layer.recipes:
+        for m, qty in recipe.inputs.items():
+            if qty > 0:
+                consumers.setdefault(m, []).append((recipe, float(qty)))
+    floors = window.recipe_floor or {}
+    totals: dict[str, float] = {}
+
+    def _total(recipe: ReactionRecipe) -> float:
+        """Useful runs over both windows together."""
+        if recipe.fit <= 0 or recipe.product_type_id in window.manual_buy:
+            return 0.0
+        if recipe.key in totals:
+            return totals[recipe.key]
+        totals[recipe.key] = math.inf     # seen again below = a loop
+        useful = 0.0
+        for m, out in recipe.outputs.items():
+            if out <= 0:
+                continue
+            need = (
+                float(window.demand.get(m, 0.0)) + window.demand2(m)
+                + float(keep_cap.get(m, 0.0))
+                - float(window.on_hand.get(m, 0.0))
+                - float(window.incoming1.get(m, 0.0))
+                + sum(qty * _total(user) for user, qty in consumers.get(m, ()))
+            )
+            useful = max(useful, need / float(out))
+        totals[recipe.key] = max(useful, sum(floors.get(recipe.key, (0.0, 0.0))))
+        return totals[recipe.key]
+
+    caps: dict[str, tuple[float, float]] = {}
+    for recipe in layer.recipes:
+        total = _total(recipe)
+        first = total
+        for m, qty in recipe.inputs.items():
+            buyable = buy1_cap.get(m)
+            if qty > 0 and buyable is not None:
+                first = min(
+                    first, (float(window.on_hand.get(m, 0.0)) + buyable) / float(qty))
+        caps[recipe.key] = (first, total)
+    return caps
+
+
+def _job_bounds(
+    recipe: ReactionRecipe, cap1: float, cap2: float,
+) -> tuple[Optional[float], Optional[float]]:
+    """Upper bounds for one recipe's integer columns (W1 jobs, new formulas)
+    from its ``_useful_run_caps``; ``None`` = unbounded.
+
+    Integer columns without an upper bound made HiGHS slow: its root node
+    spent seconds generating cuts on them. The bounds are small whole numbers
+    by construction; anything above ``_MAX_INTEGER_BOUND`` is left out, since
+    a huge finite one (1e10) once hung HiGHS on aarch64 past its time limit."""
+    if recipe.fit <= 0:
+        return 0.0, 0.0
+    jobs1 = cap1 / recipe.fit
+    jobs = max(jobs1, cap2 / recipe.fit)
+    return (
+        float(math.ceil(jobs1)) if jobs1 <= _MAX_INTEGER_BOUND else None,
+        float(max(0, math.ceil(jobs) - recipe.owned_formulas))
+        if jobs <= _MAX_INTEGER_BOUND else None,
+    )
+
+
+def _job_units(layer: ReactionLayer) -> dict[int, float]:
+    """Per material the most units one full job makes or uses."""
+    units: dict[int, float] = {}
+    for recipe in layer.recipes:
+        for per_run in (recipe.inputs, recipe.outputs):
+            for m, qty in per_run.items():
+                units[m] = max(units.get(m, 1.0), float(qty) * max(recipe.fit, 1))
+    return units
+
+
+def _milp(
+    model: Mapping[str, Any], integrality: np.ndarray, abs_gap: float,
+) -> OptimizeResult:
+    with warnings.catch_warnings():
+        # scipy does not list mip_abs_gap; it passes it to HiGHS verbatim.
+        warnings.filterwarnings(
+            "ignore", message="Unrecognized options", category=OptimizeWarning)
+        return linprog(**model, integrality=integrality, options={
+            "time_limit": _MIP_TIME_LIMIT_SECONDS,
+            "mip_rel_gap": _MIP_REL_GAP,
+            "mip_abs_gap": abs_gap,
+        })
+
+
+def _scaled_milp(
+    model: Mapping[str, Any], integrality: np.ndarray, unit: np.ndarray,
+) -> OptimizeResult:
+    """Integer solve with every column measured in ``unit`` (whole jobs
+    instead of single units, so coefficients are near 1) and money in M ISK.
+    HiGHS' cuts close far more of the gap on that form.
+
+    Its tolerances then mean a share of a job, so the plan itself comes from
+    the original model: the found job and formula counts are fixed and the
+    rest is solved again as an LP."""
+    def _power_of_two(values: np.ndarray) -> np.ndarray:
+        # Exact in floating point: dividing by it cannot turn a row that is
+        # just met into one that is just missed.
+        return np.exp2(np.round(np.log2(np.where(values > 0, values, 1.0))))
+
+    unit = np.where(integrality == 1, 1.0, _power_of_two(unit))
+    a_ub = model["A_ub"] * unit
+    row_scale = _power_of_two(np.abs(a_ub).max(axis=1))
+    scaled = dict(
+        model,
+        c=model["c"] * unit / _SCALED_ISK,
+        A_ub=a_ub / row_scale[:, None],
+        b_ub=model["b_ub"] / row_scale,
+        bounds=[
+            (None if low is None else low / u, None if high is None else high / u)
+            for (low, high), u in zip(model["bounds"], unit)
+        ],
+    )
+    found = _milp(scaled, integrality, _MIP_ABS_GAP / _SCALED_ISK)
+    if found.x is None:
+        return found
+    bounds = list(model["bounds"])
+    for idx in np.flatnonzero(integrality):
+        whole = float(round(found.x[idx]))
+        bounds[idx] = (whole, whole)
+    exact = linprog(**dict(model, bounds=bounds))
+    found.x = exact.x if exact.success else found.x * unit
+    found.fun = float(model["c"] @ found.x)
+    return found
+
+
 def _solve_mip(
     layer: ReactionLayer,
     window: ReactionWindow,
@@ -1012,11 +1154,30 @@ def _solve_mip(
             bounds[idx] = (float(qty), float(qty))
             c[idx] = 0.0
 
-    a_rows: list[list[float]] = []
+    integer = not continuous and fix_jobs is None
+    if integer:
+        buy1_cap = {m: bounds[i_buy1 + mat_index[m]][1] for m in materials}
+        run_caps = _useful_run_caps(layer, window, keep_cap, buy1_cap)
+        for i, recipe in enumerate(recipes):
+            max_jobs, max_new = _job_bounds(recipe, *run_caps[recipe.key])
+            if not window.buffer:
+                # This solve has several equally cheap plans, and the one it
+                # returns decides what is bought in W1 (and so the buffer
+                # solve's purchase caps). Tight bounds moved it to plans that
+                # build in W1 what only W2 needs; a loose one on the formulas
+                # keeps the usual plan and is fast enough here.
+                max_jobs = None
+                if max_new is not None:
+                    max_new = max(max_new, float(max(slots1, slots2)))
+            for idx, high in ((i_jobs1 + i, max_jobs), (i_new + i, max_new)):
+                if bounds[idx][1] is None:
+                    bounds[idx] = (0.0, high)
+
+    a_rows: list[np.ndarray] = []
     b_rows: list[float] = []
 
-    def _new_row() -> list[float]:
-        return [0.0] * n_vars
+    def _new_row() -> np.ndarray:
+        return np.zeros(n_vars, dtype=float)
 
     # --- Inputs W1: sum in*runs1 - buy1 <= on_hand
     for m in materials:
@@ -1192,29 +1353,29 @@ def _solve_mip(
     a_ub = np.array(a_rows, dtype=float)
     b_ub = np.array(b_rows, dtype=float)
 
-    if continuous or fix_jobs is not None:
-        integrality = None
+    model = dict(c=c, A_ub=a_ub, b_ub=b_ub, bounds=bounds, method="highs")
+    if not integer:
+        result = linprog(**model)
     else:
         # W2 jobs stay continuous (preview); only W1 jobs and formula buys
         # are integer — halves the MIP vs making both windows integer.
         integrality = np.zeros(n_vars, dtype=int)
-        for i in range(n_r):
-            integrality[i_jobs1 + i] = 1
-            integrality[i_new + i] = 1
-
-    kwargs = dict(c=c, A_ub=a_ub, b_ub=b_ub, bounds=bounds, method="highs")
-    if integrality is not None:
-        kwargs["integrality"] = integrality
-        kwargs["options"] = {
-            "time_limit": _MIP_TIME_LIMIT_SECONDS,
-            "mip_rel_gap": _BUFFER_MIP_REL_GAP if window.buffer else _MIP_REL_GAP,
-            "mip_abs_gap": _MIP_ABS_GAP,
-        }
-    with warnings.catch_warnings():
-        # scipy does not list mip_abs_gap; it passes it to HiGHS verbatim.
-        warnings.filterwarnings(
-            "ignore", message="Unrecognized options", category=OptimizeWarning)
-        result = linprog(**kwargs)
+        integrality[i_jobs1:i_jobs1 + n_r] = 1
+        integrality[i_new:i_new + n_r] = 1
+        if window.buffer:
+            unit = np.ones(n_vars, dtype=float)
+            job_units = _job_units(layer)
+            for i, recipe in enumerate(recipes):
+                unit[i_runs1 + i] = unit[i_runs2 + i] = max(recipe.fit, 1)
+            for m, idx in mat_index.items():
+                for offset in (i_buy1, i_buy2, i_keep):
+                    unit[offset + idx] = job_units.get(m, 1.0)
+            for p, idx in prod_index.items():
+                for offset in (i_short1, i_short2, i_defer, i_bshort2):
+                    unit[offset + idx] = job_units.get(p, 1.0)
+            result = _scaled_milp(model, integrality, unit)
+        else:
+            result = _milp(model, integrality, _MIP_ABS_GAP)
     msg = result.message.strip() if result.message else ""
     time_limit = (
         "time limit" in msg.lower()
@@ -2737,6 +2898,58 @@ def plan_payload(
     }
 
 
+# Solutions by full input content: plan_production and plan_asset_optimized
+# pose the same problem in separate plan contexts, and so does a refresh that
+# changed nothing. ``solve`` is a pure function of (layer, window), so an entry
+# is never stale and holds nothing a tenant with the same input would not
+# compute itself: no TTL, no invalidation (docs/claude/caching.md).
+_SOLUTION_CACHE_MAX = 8
+_solution_cache: dict[tuple, ReactionPlan] = {}
+_solution_lock = threading.Lock()  # guards the two dicts only, never held while solving
+_solution_key_locks: dict[tuple, threading.Lock] = {}  # same-input callers share one solve
+
+
+def clear_solution_cache() -> None:
+    with _solution_lock:
+        _solution_cache.clear()
+
+
+def _frozen(value: Any) -> Any:
+    """Hashable copy of the content. Dataclasses are read field by field, so a
+    field added later is part of the key without a change here."""
+    if is_dataclass(value):
+        return tuple(_frozen(getattr(value, f.name)) for f in fields(value))
+    if isinstance(value, Mapping):
+        return tuple(sorted((k, _frozen(v)) for k, v in value.items()))
+    if isinstance(value, (list, tuple)):
+        return tuple(_frozen(v) for v in value)
+    return value
+
+
+def _solve_shared(layer: ReactionLayer, window: ReactionWindow) -> ReactionPlan:
+    """``solve``, or a copy of its earlier result for the same content. A
+    failed or time-limited result is not kept: the next plan tries again."""
+    key = (_frozen(layer), _frozen(window))
+    with _solution_lock:
+        key_lock = _solution_key_locks.setdefault(key, threading.Lock())
+    try:
+        with key_lock:
+            with _solution_lock:
+                plan = _solution_cache.get(key)
+            if plan is None:
+                plan = solve(layer, window)
+                if plan.solve_ok and not any("time limit" in w for w in plan.warnings):
+                    with _solution_lock:
+                        _solution_cache[key] = plan
+                        while len(_solution_cache) > _SOLUTION_CACHE_MAX:
+                            del _solution_cache[next(iter(_solution_cache))]
+            return copy.deepcopy(plan)
+    finally:
+        with _solution_lock:
+            if _solution_key_locks.get(key) is key_lock:
+                del _solution_key_locks[key]
+
+
 def solve_cached(
     ctx: Any,
     cfg: ProductionConfig,
@@ -2802,7 +3015,7 @@ def solve_cached(
         buffer=buffer,
         value_per_unit=value_per_unit,
     )
-    plan = solve(layer, window) if layer.recipes else ReactionPlan(
+    plan = _solve_shared(layer, window) if layer.recipes else ReactionPlan(
         recipes=(), buy={}, total_cost=0.0, slot_shadow_price=0.0,
         formula_shadow_prices={}, warnings=(), slots=window.slots,
         w1_cost=0.0, w2_preview_cost=0.0,

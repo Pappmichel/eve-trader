@@ -56,6 +56,13 @@ _expires_seen: ContextVar[Optional[list[datetime]]] = ContextVar(
 )
 storage.register_thread_local_contextvar(_expires_seen, None)
 
+# `Expires` of every page of an order-book read, public ones included
+# (_collect_page_expires).
+_page_expires_seen: ContextVar[Optional[list[datetime]]] = ContextVar(
+    "esi_page_expires_seen", default=None,
+)
+storage.register_thread_local_contextvar(_page_expires_seen, None)
+
 
 @contextmanager
 def collect_last_modified() -> Iterator[list[datetime]]:
@@ -82,6 +89,19 @@ def collect_expires() -> Iterator[list[datetime]]:
 
 
 @contextmanager
+def _collect_page_expires() -> Iterator[list[datetime]]:
+    """`Expires` of every page the accepted `_get_all_pages` pass read in
+    this block, public reads included. Kept apart from collect_expires: that
+    one feeds the sync freshness and must only see authenticated reads."""
+    seen: list[datetime] = []
+    token = _page_expires_seen.set(seen)
+    try:
+        yield seen
+    finally:
+        _page_expires_seen.reset(token)
+
+
+@contextmanager
 def ignore_last_modified() -> Iterator[None]:
     """Reads in this block do not count toward the collector's data age:
     for side reads such as the realized-profit archive's order history,
@@ -102,6 +122,18 @@ def _note_last_modified(resp: requests.Response) -> None:
     _note_http_date(resp, "Expires", _expires_seen.get())
 
 
+def _book_ttl_seconds(responses_expires: list[datetime]) -> float:
+    """How long an order book just read stays good: until the earliest page
+    `Expires` (ESI recomputes a book every five minutes, so asking sooner
+    returns the same data), at least _ORDER_BOOK_CACHE_TTL and at most
+    _ORDER_BOOK_CACHE_MAX_TTL. Without a readable header the minimum."""
+    low, high = ESIClient._ORDER_BOOK_CACHE_TTL, ESIClient._ORDER_BOOK_CACHE_MAX_TTL
+    if not responses_expires:
+        return low
+    left = min(responses_expires).timestamp() - time.time()
+    return min(max(left, low), high)
+
+
 def _note_http_date(resp: requests.Response, header: str,
                     seen: Optional[list[datetime]]) -> None:
     if seen is None:
@@ -118,6 +150,29 @@ def _note_http_date(resp: requests.Response, header: str,
 
 class ESIError(RuntimeError):
     pass
+
+
+SLOW_ESI_SECONDS = 5.0
+_ESI_LOG_INTERVAL_SECONDS = 60.0
+_esi_log_lock = threading.Lock()
+_esi_log_state: dict[tuple[str, str], tuple[float, int]] = {}
+
+
+def _log_esi_trouble(kind: str, url: str, detail: str) -> None:
+    """One WARNING per kind of trouble and route a minute, with the number
+    of repeats left out since the last one: a rate limit hits hundreds of
+    parallel reads at once. Ids are cut from the route, so the log names no
+    character and every item of a market shares one entry."""
+    route = re.sub(r"\d{3,}", "{id}", url.split("?")[0].split("evetech.net", 1)[-1])
+    now = time.monotonic()
+    with _esi_log_lock:
+        last, skipped = _esi_log_state.get((kind, route), (None, 0))
+        if last is not None and now - last < _ESI_LOG_INTERVAL_SECONDS:
+            _esi_log_state[(kind, route)] = (last, skipped + 1)
+            return
+        _esi_log_state[(kind, route)] = (now, 0)
+    log.warning("ESI %s: %s %s%s", kind, route, detail,
+                f" ({skipped} more since the last message)" if skipped else "")
 
 
 class ESIHTTPError(ESIError):
@@ -152,6 +207,11 @@ class ESIRateLimited(ESIError):
         self.group = group
         super().__init__(f"ESI rate limit{f' on {group}' if group else ''}: "
                          f"try again in {int(retry_after)} s.")
+
+
+class ESIBookSlow(ESIError):
+    """The structure book was not there within the caller's `max_wait`. The
+    download goes on in the background and fills the cache."""
 
 
 class ESIDeliveryUnknown(ESIError):
@@ -312,6 +372,18 @@ class OrderStats:
     buy_volume: float
 
 
+class _BookRefresh:
+    """One running background read of a structure book. Callers with a
+    `max_wait` wait on `done`; `error` is set instead of a cached book when
+    the read failed."""
+
+    def __init__(self) -> None:
+        self.started = time.monotonic()
+        self.done = threading.Event()
+        self.orders: Optional[list[dict]] = None
+        self.error: Optional[Exception] = None
+
+
 class ESIClient:
     # Class-level (not per-instance): ESI's error limit is enforced per
     # calling IP by CCP, not per ESIClient object, and this app creates a
@@ -390,16 +462,35 @@ class ESIClient:
     # (OrderStats/order dicts) - nothing tenant-specific (a config value, a
     # computed number) ever goes into these caches, so sharing them across
     # tenants can't reintroduce issue #54's cross-tenant leak class.
+    #
+    # 30s is only the minimum (used as is when a response has no Expires
+    # header): a book is kept until ESI's own Expires, about five minutes,
+    # because until then ESI answers with the same data (2026-12-21: the C-J
+    # book is 54 pages and took 8-15 s whenever ESI had to rebuild them, and
+    # every price list paid that again after 30 s). See _book_ttl_seconds.
     _ORDER_BOOK_CACHE_TTL = 30  # seconds
+    _ORDER_BOOK_CACHE_MAX_TTL = 600  # seconds
     _region_order_stats_cache: dict[tuple[int, int], list[dict]] = {}
-    _region_order_stats_cache_at: dict[tuple[int, int], float] = {}
+    _region_order_stats_expires_at: dict[tuple[int, int], float] = {}
+    _region_books_next_sweep = 0.0
     _region_order_stats_locks: dict[tuple[int, int], threading.Lock] = {}
     # Keyed by (structure_id, auth_role) — auth_role is the ESI principal
     # (typically "seller:<char_id>"), not tenant_id. Two characters in the
     # same tenant can have different docking/ESI rights; caching by tenant
     # would reuse one principal's book (or 403) for the other (F-02).
     _structure_book_cache: dict[tuple[int, str], list[dict]] = {}
-    _structure_book_cache_at: dict[tuple[int, str], float] = {}
+    _structure_book_expires_at: dict[tuple[int, str], float] = {}
+    # An expired structure book is still served this long while one background
+    # thread reads the new one, so a page load does not wait for the download.
+    # Callers that compare own orders with the book pass allow_stale=False.
+    _STRUCTURE_BOOK_STALE_SECONDS = 300
+    _structure_book_refreshing: dict[tuple[int, str], _BookRefresh] = {}
+    # A character without docking access gets a 403 on every try. Remembered
+    # per principal, so the price readers that walk all candidates do not
+    # spend a call (and ESI error budget) on it for every list.
+    _STRUCTURE_BOOK_FORBIDDEN_TTL = 300  # seconds
+    _structure_book_forbidden: dict[tuple[int, str], tuple[float, str]] = {}
+    _STRUCTURE_BOOK_WORKERS = 12  # 54 pages; six at a time took twice as long
     _structure_book_locks: dict[tuple[int, str], threading.Lock] = {}
     _order_book_locks_guard = threading.Lock()  # protects creation of a new per-key lock only, never held during a fetch
 
@@ -522,9 +613,12 @@ class ESIClient:
         re-fetch - exists for tests, same reason clear_price_caches does."""
         with cls._order_book_locks_guard:
             cls._region_order_stats_cache.clear()
-            cls._region_order_stats_cache_at.clear()
+            cls._region_order_stats_expires_at.clear()
+            cls._region_books_next_sweep = 0.0
             cls._structure_book_cache.clear()
-            cls._structure_book_cache_at.clear()
+            cls._structure_book_expires_at.clear()
+            cls._structure_book_refreshing.clear()
+            cls._structure_book_forbidden.clear()
 
     @classmethod
     def clear_character_public_info_cache(cls) -> None:
@@ -648,6 +742,7 @@ class ESIClient:
                 raise ESIError(message) from e
         for attempt in range(1, retries + 1):
             self._await_error_budget()
+            started = time.monotonic()
             try:
                 resp = self.session.get(url, params=params, headers=headers, timeout=30)
             except requests.RequestException as e:
@@ -657,11 +752,19 @@ class ESIClient:
                 # class as _post_response raising HTTPError before it was
                 # converted. Retry like a 502; convert to ESIError so callers
                 # already wrapping ESIError keep covering the outage path.
+                _log_esi_trouble("read failed", url, f"attempt {attempt}/{retries}, {type(e).__name__} "
+                                                     f"after {time.monotonic() - started:.1f} s")
                 if attempt < retries:
                     time.sleep(attempt * 1.5)
                     continue
                 raise ESIError(f"Request failed for {url}: {e}") from e
+            took = time.monotonic() - started
             self._record_error_budget(resp)
+            if resp.status_code in (420, 429, 500, 502, 503, 504):
+                _log_esi_trouble(f"HTTP {resp.status_code}", url,
+                                 f"attempt {attempt}/{retries} after {took:.1f} s")
+            elif took >= SLOW_ESI_SECONDS:
+                _log_esi_trouble("slow read", url, f"{took:.1f} s")
             if resp.status_code == 200:
                 if auth_role:
                     _note_last_modified(resp)
@@ -848,12 +951,18 @@ class ESIClient:
             token = _last_modified_seen.set(None)
             token_exp = _expires_seen.set(None)
             try:
+                started = time.monotonic()
                 out, responses, problem = self._get_all_pages_once(
                     path, params, auth_role, max_workers)
+                took = time.monotonic() - started
+                if took >= SLOW_ESI_SECONDS:
+                    _log_esi_trouble("slow paged read", path, f"{took:.1f} s for {len(responses)} pages")
             finally:
                 _expires_seen.reset(token_exp)
                 _last_modified_seen.reset(token)
             if not problem:
+                for page_resp in responses:
+                    _note_http_date(page_resp, "Expires", _page_expires_seen.get())
                 if auth_role and (collector is not None or expires_collector is not None):
                     for page_resp in responses:
                         token = _last_modified_seen.set(collector)
@@ -1005,6 +1114,20 @@ class ESIClient:
                           params={"datasource": "tranquility"}, auth_role=auth_role)
 
     # -------------------------------------------------------------- markets
+    @classmethod
+    def _drop_expired_region_books(cls) -> None:
+        """Expired books are never read again, only replaced; without this the
+        cache kept every type ever priced until the next restart. At most once
+        a minute."""
+        now = time.time()
+        with cls._order_book_locks_guard:
+            if now < cls._region_books_next_sweep:
+                return
+            cls._region_books_next_sweep = now + 60
+            for key in [k for k, expires in list(cls._region_order_stats_expires_at.items()) if expires <= now]:
+                cls._region_order_stats_expires_at.pop(key, None)
+                cls._region_order_stats_cache.pop(key, None)
+
     def region_orders_raw(self, region_id: int, type_id: int) -> list[dict]:
         """The region's full, unsummarized order book for one type_id - every
         order (both is_buy_order true/false), with location_id so a caller
@@ -1020,20 +1143,22 @@ class ESIClient:
         that, and every other pagination-capable endpoint in this file
         already gets the same treatment.
 
-        Cached class-wide for _ORDER_BOOK_CACHE_TTL seconds, keyed by
+        Cached class-wide until ESI's Expires (_book_ttl_seconds), keyed by
         (region_id, type_id) - see that constant's own comment (GitHub issue
         #103)."""
         key = (region_id, type_id)
         with self._lock_for_key(self._region_order_stats_locks, key):
-            cached_at = self._region_order_stats_cache_at.get(key, 0.0)
-            if key in self._region_order_stats_cache and (time.time() - cached_at) < self._ORDER_BOOK_CACHE_TTL:
-                return self._region_order_stats_cache[key]
+            cached = self._region_order_stats_cache.get(key)  # one read: the sweep may drop it
+            if cached is not None and time.time() < self._region_order_stats_expires_at.get(key, 0.0):
+                return cached
 
-            orders = self._get_all_pages(
-                f"/markets/{region_id}/orders/",
-                params={"datasource": "tranquility", "type_id": type_id, "order_type": "all"})
+            with _collect_page_expires() as expires:
+                orders = self._get_all_pages(
+                    f"/markets/{region_id}/orders/",
+                    params={"datasource": "tranquility", "type_id": type_id, "order_type": "all"})
+            self._drop_expired_region_books()
             self._region_order_stats_cache[key] = orders
-            self._region_order_stats_cache_at[key] = time.time()
+            self._region_order_stats_expires_at[key] = time.time() + _book_ttl_seconds(expires)
             return orders
 
     def region_order_stats(self, region_id: int, type_id: int) -> OrderStats:
@@ -1116,37 +1241,142 @@ class ESIClient:
         orders = [o for o in orders if o.get("type_id") == type_id]
         return _summarize_orders(orders)
 
-    def structure_orders_raw(self, structure_id: int, auth_role: str) -> list[dict]:
+    def structure_orders_raw(self, structure_id: int, auth_role: str,
+                             allow_stale: bool = True,
+                             max_wait: Optional[float] = None) -> list[dict]:
         """The structure's full, unsummarized order book (every order, every
         type_id) - shared raw fetch behind structure_order_stats_bulk and
         own_orders.check_undercut_pooled, both of which need the whole book anyway
         (ESI's /markets/structures/{id}/ endpoint has no type_id filter) and
         would otherwise each re-download it separately.
 
-        Cached class-wide for _ORDER_BOOK_CACHE_TTL seconds, keyed by
+        Cached class-wide until ESI's Expires (_book_ttl_seconds), keyed by
         (structure_id, auth_role). The book is the same market, but the
         ESI response depends on which character's token fetched it
         (docking/ACL). auth_role is that principal; tenant_id is not.
-        """
-        cache_key = (structure_id, auth_role)
-        with self._lock_for_key(self._structure_book_locks, cache_key):
-            cached_at = self._structure_book_cache_at.get(cache_key, 0.0)
-            if cache_key in self._structure_book_cache and (time.time() - cached_at) < self._ORDER_BOOK_CACHE_TTL:
-                return list(self._structure_book_cache[cache_key])
 
-            orders = self._get_all_pages(f"/markets/structures/{structure_id}/",
-                                          params={"datasource": "tranquility"}, auth_role=auth_role)
-            self._structure_book_cache[cache_key] = orders
-            self._structure_book_cache_at[cache_key] = time.time()
+        For _STRUCTURE_BOOK_STALE_SECONDS after that, `allow_stale` callers
+        get the expired book at once and a background thread reads the new
+        one. `allow_stale=False` waits for it. A 403 is remembered per
+        principal for _STRUCTURE_BOOK_FORBIDDEN_TTL seconds.
+
+        With `max_wait` a missing book is read in a background thread and
+        ESIBookSlow is raised when it takes longer than that many seconds,
+        counted from the start of the read: a second caller during the same
+        slow read does not wait the full time again.
+        """
+        key = (structure_id, auth_role)
+        if allow_stale:
+            # Before the key lock: a refresh in flight holds it.
+            book = self._stale_structure_book(key)
+            if book is not None:
+                return book
+        if max_wait is not None:
+            return self._structure_book_within(key, max_wait)
+        with self._lock_for_key(self._structure_book_locks, key):
+            if (key in self._structure_book_cache
+                    and time.time() < self._structure_book_expires_at.get(key, 0.0)):
+                return list(self._structure_book_cache[key])
+            forbidden = self._structure_book_forbidden.get(key)
+            if forbidden is not None:
+                if time.time() - forbidden[0] < self._STRUCTURE_BOOK_FORBIDDEN_TTL:
+                    raise ESIStatusError(403, forbidden[1])
+                self._structure_book_forbidden.pop(key, None)
+
+            try:
+                with _collect_page_expires() as expires:
+                    orders = self._get_all_pages(
+                        f"/markets/structures/{structure_id}/",
+                        params={"datasource": "tranquility"}, auth_role=auth_role,
+                        max_workers=self._STRUCTURE_BOOK_WORKERS)
+            except ESIStatusError as e:
+                if e.status == 403:
+                    self._structure_book_forbidden[key] = (time.time(), str(e))
+                    # Access is gone: the old book must not be served either.
+                    self._structure_book_cache.pop(key, None)
+                    self._structure_book_expires_at.pop(key, None)
+                raise
+            self._structure_book_cache[key] = orders
+            self._structure_book_expires_at[key] = time.time() + _book_ttl_seconds(expires)
             return list(orders)
 
+    def _stale_structure_book(self, key: tuple[int, str]) -> Optional[list[dict]]:
+        """The expired-but-recent book for `key`, after making sure one
+        background refresh is running; None when the caller has to go the
+        normal way (fresh book, no book, or too old)."""
+        now = time.time()
+        with self._order_book_locks_guard:
+            book = self._structure_book_cache.get(key)
+            expired_for = now - self._structure_book_expires_at.get(key, 0.0)
+            if book is None or not 0 <= expired_for < self._STRUCTURE_BOOK_STALE_SECONDS:
+                return None
+        self._start_book_refresh(key)
+        return list(book)
+
+    def _structure_book_within(self, key: tuple[int, str], max_wait: float) -> list[dict]:
+        with self._order_book_locks_guard:
+            if (key in self._structure_book_cache
+                    and time.time() < self._structure_book_expires_at.get(key, 0.0)):
+                return list(self._structure_book_cache[key])
+            forbidden = self._structure_book_forbidden.get(key)
+        if forbidden is not None and time.time() - forbidden[0] < self._STRUCTURE_BOOK_FORBIDDEN_TTL:
+            raise ESIStatusError(403, forbidden[1])
+        refresh = self._start_book_refresh(key)
+        if refresh is None:  # no thread to be had: read it here
+            return self.structure_orders_raw(key[0], key[1], allow_stale=False)
+        if not refresh.done.wait(max(0.0, max_wait - (time.monotonic() - refresh.started))):
+            raise ESIBookSlow(f"The order book of structure {key[0]} took longer than {max_wait:g} s.")
+        if refresh.error is not None:
+            raise refresh.error
+        return list(refresh.orders or [])
+
+    def _start_book_refresh(self, key: tuple[int, str]) -> Optional[_BookRefresh]:
+        """The running background read of `key`, started if there is none.
+        None when no thread could be started."""
+        with self._order_book_locks_guard:
+            refresh = self._structure_book_refreshing.get(key)
+            start = refresh is None
+            if start:
+                refresh = self._structure_book_refreshing[key] = _BookRefresh()
+        if start:
+            # A client of its own: requests.Session and TokenManager belong to
+            # the request that is about to finish. with_current_tenant: a
+            # token refresh in the thread writes under this tenant.
+            try:
+                worker = type(self)(self.cfg, TokenManager(self.tokens.cfg))
+                threading.Thread(
+                    target=storage.with_current_tenant(lambda: worker._refresh_structure_book(key, refresh)),
+                    daemon=True, name=f"structure-book-{key[0]}",
+                ).start()
+            except Exception as e:  # noqa: BLE001 - the next caller tries again
+                log.warning("Could not start a structure book refresh", exc_info=True)
+                with self._order_book_locks_guard:
+                    self._structure_book_refreshing.pop(key, None)
+                refresh.error = e
+                refresh.done.set()
+                return None
+        return refresh
+
+    def _refresh_structure_book(self, key: tuple[int, str], refresh: _BookRefresh) -> None:
+        try:
+            refresh.orders = self.structure_orders_raw(key[0], key[1], allow_stale=False)
+        except Exception as e:  # noqa: BLE001 - handed to whoever waits for this read
+            refresh.error = e
+            log.warning("Background refresh of structure book %s failed: %s", key[0], e)
+        finally:
+            with self._order_book_locks_guard:
+                self._structure_book_refreshing.pop(key, None)
+            refresh.done.set()
+
     def structure_order_stats_bulk(self, structure_id: int, type_ids: list[int],
-                                    auth_role: str) -> dict[int, OrderStats]:
+                                    auth_role: str,
+                                    max_wait: Optional[float] = None) -> dict[int, OrderStats]:
         """Downloads the structure's full order book exactly once (ESI's
         /markets/structures/{id}/ endpoint has no type_id filter, unlike
         regional orders), then groups locally per type_id - replaces what used
-        to be one full-book re-download *per shortlist item*."""
-        orders = self.structure_orders_raw(structure_id, auth_role)
+        to be one full-book re-download *per shortlist item*. `max_wait`: see
+        structure_orders_raw."""
+        orders = self.structure_orders_raw(structure_id, auth_role, max_wait=max_wait)
         by_type: dict[int, list[dict]] = {}
         for o in orders:
             by_type.setdefault(o.get("type_id"), []).append(o)

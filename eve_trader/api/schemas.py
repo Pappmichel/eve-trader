@@ -983,6 +983,7 @@ class DoctrineStatus(_Base):
     contract_rollup: str
     stockpile_rollup: str
     fittings: list[FittingStatus] = []
+    home_book_slow: bool = False
 
 
 class WealthDelta(_Base):
@@ -1233,6 +1234,8 @@ class ProductionPlan(BaseModel):
     # Hours since the oldest ESI adjusted-price / cost-index refresh that
     # was still served after a failed refresh; None when fresh.
     price_data_stale_hours: Optional[float] = None
+    # C-J prices are Goonmetrics quotes: ESI's book took too long this run.
+    home_book_slow: bool = False
     # Material type ids of this plan's recipes that ESI has no adjusted price
     # for: their share of Job Cost reads 0 (informational, numbers unchanged).
     adjusted_prices_missing: list[int] = Field(default_factory=list)
@@ -1264,6 +1267,8 @@ class AssetPlan(BaseModel):
     cost_indices_available: bool = True
     prices_available: bool = True
     price_data_stale_hours: Optional[float] = None
+    # C-J prices are Goonmetrics quotes: ESI's book took too long this run.
+    home_book_slow: bool = False
     # Material type ids of this plan's recipes that ESI has no adjusted price
     # for: their share of Job Cost reads 0 (informational, numbers unchanged).
     adjusted_prices_missing: list[int] = Field(default_factory=list)
@@ -1308,6 +1313,8 @@ class SpecialOrderComputeResult(BaseModel):
     cost_indices_available: bool = True
     prices_available: bool = True
     price_data_stale_hours: Optional[float] = None
+    # C-J prices are Goonmetrics quotes: ESI's book took too long this run.
+    home_book_slow: bool = False
     # Material type ids of this plan's recipes that ESI has no adjusted price
     # for: their share of Job Cost reads 0 (informational, numbers unchanged).
     adjusted_prices_missing: list[int] = Field(default_factory=list)

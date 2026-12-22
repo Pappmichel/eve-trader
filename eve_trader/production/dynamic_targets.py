@@ -650,6 +650,12 @@ def preview_dynamic_targets(cfg: ProductionConfig = PRODUCTION_CONFIG, *, ctx=No
     specs = build_specs(rows, modes)
     if not specs:
         return {"rows": [], "summary": _summary([], None), "own": _own_info(UNAVAILABLE_OWN)}
+    from . import engine
+    with engine.planner_reads():
+        return _preview(cfg, specs, ctx, client)
+
+
+def _preview(cfg: ProductionConfig, specs: list[RowSpec], ctx, client) -> dict:
     ctx = ctx if ctx is not None else _make_context(cfg)
     cost_memo, t2_memo, alchemy_memo = {}, {}, {}
     day = _today()
@@ -725,14 +731,16 @@ def recalculate_dynamic_targets(cfg: ProductionConfig = PRODUCTION_CONFIG, *, ct
     modes = storage.load_stock_target_modes()
     if not dynamic_specs(rows, modes):
         return {"written": 0}
-    # Build context before invalidate_today: an outage must not wipe today's
-    # frozen values and then refuse to rewrite them.
-    ctx = ctx if ctx is not None else _make_context(cfg)
-    if not getattr(ctx, "job_costs_reliable", True) or not getattr(ctx, "prices_available", True):
-        raise ValueError(
-            "Market quotes or job-cost data are unavailable right now; "
-            "keeping today's dynamic targets unchanged. Try again once ESI is reachable."
-        )
-    invalidate_today()
-    written = ensure_dynamic_targets_frozen(cfg, ctx, {}, {}, {}, modes=modes, force=True, client=client)
+    from . import engine
+    with engine.planner_reads():
+        # Build context before invalidate_today: an outage must not wipe today's
+        # frozen values and then refuse to rewrite them.
+        ctx = ctx if ctx is not None else _make_context(cfg)
+        if not getattr(ctx, "job_costs_reliable", True) or not getattr(ctx, "prices_available", True):
+            raise ValueError(
+                "Market quotes or job-cost data are unavailable right now; "
+                "keeping today's dynamic targets unchanged. Try again once ESI is reachable."
+            )
+        invalidate_today()
+        written = ensure_dynamic_targets_frozen(cfg, ctx, {}, {}, {}, modes=modes, force=True, client=client)
     return {"written": written}

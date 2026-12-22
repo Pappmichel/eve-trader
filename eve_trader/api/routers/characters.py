@@ -11,6 +11,8 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel
 
 from . import auth
+from .. import deferred
+from ...actions import ActionError as AppActionError
 from ...esi_data import actions as esi_actions
 from ...esi_data.actions import ActionError
 from ..schemas import NameText
@@ -21,7 +23,7 @@ router = APIRouter()
 def _wrap(fn, **kwargs):
     try:
         return fn(**kwargs)
-    except ActionError as e:
+    except (ActionError, AppActionError) as e:  # AppActionError: api/deferred.py
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 
@@ -129,7 +131,15 @@ def add_start(request: Request, response: Response):
 
 @router.post("/sync")
 def sync(tool_key: Optional[str] = None):
-    return _wrap(esi_actions.do_sync, tool_key=tool_key)
+    """A run over deferred.WAIT_SECONDS answers 202 {"pending": run_id}; the
+    client then asks /sync/status (api/deferred.py)."""
+    return _wrap(deferred.run, name=f"character-sync:{tool_key or ''}",
+                 work=lambda: esi_actions.do_sync(tool_key=tool_key), join=True)
+
+
+@router.get("/sync/status")
+def sync_status(run_id: str, tool_key: Optional[str] = None):
+    return _wrap(deferred.wait, name=f"character-sync:{tool_key or ''}", run_id=run_id)
 
 
 @router.post("/corporation-roles/check")

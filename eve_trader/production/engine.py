@@ -2291,6 +2291,22 @@ class _PlannerReads:
         self.bpc_cost: dict[int, Optional[float]] = {}
         # (allowed_flags_tuple_or_None, exclude_intake_or_None) -> {type_id: qty}
         self.esi_stock_all: dict[tuple, dict[int, float]] = {}
+        # Whole-table totals per type (own listings, manual listings, manual
+        # stock per location, blueprint copies), loaded on first use: these
+        # tables are small, so one GROUP BY replaces one query per type.
+        self.totals: dict[tuple, dict] = {}
+        # (flags, exclude_intake, location_id, excluded systems) -> {type_id: qty}
+        # for the types known from prefetch.
+        self.esi_stock_at: dict[tuple, dict[int, float]] = {}
+        self.known_type_ids: dict[int, None] = {}
+
+    def total(self, key: tuple, type_id: int, load, default=0.0):
+        """`load()` returns {type_id: value} for the whole table; a type
+        without a row gets `default`."""
+        per_type = self.totals.get(key)
+        if per_type is None:
+            per_type = self.totals[key] = load()
+        return per_type.get(type_id, default)
 
     def _same_tenant(self) -> bool:
         return storage.get_current_tenant() == self.tenant_id
@@ -2308,6 +2324,7 @@ class _PlannerReads:
         ids = list(dict.fromkeys(int(t) for t in type_ids))
         if not ids:
             return
+        self.known_type_ids.update(dict.fromkeys(ids))
         bp_ids = list(dict.fromkeys(int(t) for t in (blueprint_type_ids or ())))
         if not bp_ids:
             # Every product's blueprint (if any) - cheap via the recipe cache.
@@ -2418,6 +2435,13 @@ def _active_planner_reads() -> Optional[_PlannerReads]:
     return scope
 
 
+def _bulk_reads() -> Optional[_PlannerReads]:
+    """The active scope if it may read the database in bulk. None without an
+    ambient tenant (unit tests that monkeypatch the single-id readers)."""
+    scope = _active_planner_reads()
+    return scope if scope is not None and scope.tenant_id is not None else None
+
+
 def _prefetch_planner_reads(type_ids: Iterable[int], cfg: ProductionConfig,
                             blueprint_type_ids: Optional[Iterable[int]] = None) -> None:
     scope = _active_planner_reads()
@@ -2459,14 +2483,54 @@ def _stock_at_location(type_id: int, location_id: Optional[int], **kwargs) -> fl
                 exclude_hangar=production_excluded_hangar(), **kwargs)
             scope.esi_stock_all.setdefault(stock_key, {})[type_id] = total
             return total
+    else:
+        scope = _bulk_reads()
+        if scope is not None and type_id in scope.known_type_ids:
+            return (_known_esi_stock_at(scope, type_id, location_id, **kwargs)
+                    + _manual_stock_at(type_id, location_id))
     char_ids, corp_ids = shared_production_owner_ids("assets")
     total = storage.esi_stock_at_location(
         type_id, location_id, owner_character_ids=char_ids, owner_corporation_ids=corp_ids,
         exclude_location_ids=production_excluded_location_ids(), exclude_hangar=production_excluded_hangar(),
         **kwargs)
     if location_id is not None:
-        total += storage.manual_stock_at_location(type_id, location_id)
+        total += _manual_stock_at(type_id, location_id)
     return total
+
+
+def _known_esi_stock_at(scope: _PlannerReads, type_id: int, location_id: int, *,
+                        allowed_flags: Optional[tuple[str, ...]] = None,
+                        exclude_intake_at_location_id: Optional[int] = None) -> float:
+    """ESI stock at one location, read for all of the run's known types at once."""
+    key = (tuple(allowed_flags) if allowed_flags else None, exclude_intake_at_location_id,
+           location_id, _excluded_reads_key())
+    bag = scope.esi_stock_at.setdefault(key, {})
+    if type_id not in bag:
+        char_ids, corp_ids = shared_production_owner_ids("assets")
+        bag.update(storage.esi_stock_at_location_bulk(
+            [t for t in scope.known_type_ids if t not in bag], location_id, allowed_flags=allowed_flags or None,
+            exclude_intake_at_location_id=exclude_intake_at_location_id,
+            owner_character_ids=char_ids, owner_corporation_ids=corp_ids,
+            exclude_location_ids=production_excluded_location_ids(),
+            exclude_hangar=production_excluded_hangar()))
+    return bag[type_id]
+
+
+def _manual_stock_at(type_id: int, location_id: int) -> float:
+    scope = _bulk_reads()
+    if scope is None:
+        return storage.manual_stock_at_location(type_id, location_id)
+    return scope.total(("manual_stock", location_id), type_id,
+                       lambda: storage.manual_stock_at_location_by_type(location_id))
+
+
+def _manual_listed_qty(type_id: int, market: str) -> float:
+    """docs/MANUAL_TRACKING_PLAN.md phase 7, decision 7."""
+    scope = _bulk_reads()
+    if scope is None:
+        return storage.manual_listed_stock_qty(type_id, market)
+    return scope.total(("manual_listed", market), type_id,
+                       lambda: storage.manual_listed_stock_by_type(market))
 
 
 def _stock_lookup(type_ids, exclude_intake_at_location_id: Optional[int] = None):
@@ -2541,6 +2605,10 @@ def _stock_holders_lookup(type_ids):
 
 def _sell_order_qty_at_location(type_id: int, location_id: int) -> float:
     char_ids, corp_ids = shared_production_owner_ids("market_orders")
+    scope = _bulk_reads()
+    if scope is not None:
+        return scope.total(("orders_at", location_id), type_id, lambda: storage.sell_order_qty_by_type(
+            location_id=location_id, owner_character_ids=char_ids, owner_corporation_ids=corp_ids))
     return storage.sell_order_qty_at_location(
         type_id, location_id, owner_character_ids=char_ids, owner_corporation_ids=corp_ids)
 
@@ -2554,6 +2622,10 @@ def _listing_region_id(cfg: ProductionConfig) -> int:
 
 def _sell_order_qty_in_region(type_id: int, region_id: int) -> float:
     char_ids, corp_ids = shared_production_owner_ids("market_orders")
+    scope = _bulk_reads()
+    if scope is not None:
+        return scope.total(("orders_in", region_id), type_id, lambda: storage.sell_order_qty_by_type(
+            region_id=region_id, owner_character_ids=char_ids, owner_corporation_ids=corp_ids))
     return storage.sell_order_qty_in_region(
         type_id, region_id, owner_character_ids=char_ids, owner_corporation_ids=corp_ids)
 
@@ -2587,6 +2659,14 @@ def _owned_bpo_best_me_te(blueprint_type_id: int) -> Optional[tuple[int, int]]:
 def _available_blueprint_copies(type_id: int, location_id: Optional[int]) -> float:
     char_ids, corp_ids = shared_production_owner_ids("blueprints")
     excluded = production_excluded_location_ids()
+    scope = _bulk_reads() if location_id is None else None
+    if scope is not None:
+        ex_key = _excluded_reads_key()
+        return (scope.total(("copies", ex_key), type_id, lambda: storage.available_blueprint_copies_by_type(
+                    owner_character_ids=char_ids, owner_corporation_ids=corp_ids,
+                    exclude_location_ids=excluded, exclude_hangar=production_excluded_hangar()))
+                + scope.total(("manual_copies", ex_key), type_id,
+                              lambda: storage.manual_bpc_runs_by_type(**production_excluded_kwargs())))
     esi_copies = storage.available_blueprint_copies(
         type_id, location_id, owner_character_ids=char_ids, owner_corporation_ids=corp_ids,
         exclude_location_ids=excluded, exclude_hangar=production_excluded_hangar())
@@ -2611,14 +2691,28 @@ def _invention_bpc_runs_in_progress(t2_blueprint_id: int, chosen: InventionResul
     char_ids, corp_ids = shared_production_owner_ids("industry_jobs")
     # Copies delivered into an excluded system do not exist for Production.
     excluded = production_excluded_location_ids()
-    successes = storage.esi_expected_invention_successes(
-        t2_blueprint_id, chosen.probability,
-        owner_character_ids=char_ids, owner_corporation_ids=corp_ids,
-        exclude_location_ids=excluded)
+    scope = _bulk_reads()
+    ex_key = _excluded_reads_key()
+    if scope is not None:
+        known, unknown_runs = scope.total(
+            ("inventions", ex_key), t2_blueprint_id, lambda: storage.esi_expected_invention_successes_by_type(
+                owner_character_ids=char_ids, owner_corporation_ids=corp_ids,
+                exclude_location_ids=excluded), default=(0.0, 0.0))
+        successes = known + unknown_runs * chosen.probability
+    else:
+        successes = storage.esi_expected_invention_successes(
+            t2_blueprint_id, chosen.probability,
+            owner_character_ids=char_ids, owner_corporation_ids=corp_ids,
+            exclude_location_ids=excluded)
     # Delivered inventions whose copies the (rarely synced) blueprint
     # snapshot does not show yet still count; their successes are known.
     lag_chars, lag_corps = _owners_sharing_both("industry_jobs", "blueprints")
-    if lag_chars or lag_corps:
+    if scope is not None and (lag_chars or lag_corps):
+        successes += scope.total(
+            ("delivered_inventions", ex_key), t2_blueprint_id,
+            lambda: storage.delivered_inventions_after_blueprints_by_type(
+                owner_character_ids=lag_chars, owner_corporation_ids=lag_corps, exclude_location_ids=excluded))
+    elif lag_chars or lag_corps:
         successes += storage.delivered_inventions_after_blueprints(
             t2_blueprint_id, owner_character_ids=lag_chars, owner_corporation_ids=lag_corps,
             exclude_location_ids=excluded)
@@ -3165,7 +3259,7 @@ def _stock_allocation(type_id: int, backup_stock: float, home_market_stock: Opti
         home_listed = (
             _sell_order_qty_at_location(type_id, cfg.home_location_id)
             if cfg.home_location_id is not None else 0.0
-        ) + storage.manual_listed_stock_qty(type_id, "home")  # docs/MANUAL_TRACKING_PLAN.md phase 7, decision 7
+        ) + _manual_listed_qty(type_id, "home")
         home_short = max(0.0, home_market_stock - home_listed)
         applied = min(surplus_stock, home_short)
         missing += home_short - applied
@@ -3173,7 +3267,7 @@ def _stock_allocation(type_id: int, backup_stock: float, home_market_stock: Opti
         reserved += applied
     if jita_market_stock:
         jita_listed = (_sell_order_qty_in_region(type_id, _listing_region_id(cfg))
-                       + storage.manual_listed_stock_qty(type_id, "jita"))
+                       + _manual_listed_qty(type_id, "jita"))
         jita_short = max(0.0, jita_market_stock - jita_listed)
         applied = min(surplus_stock, jita_short)
         missing += jita_short - applied
@@ -3182,6 +3276,7 @@ def _stock_allocation(type_id: int, backup_stock: float, home_market_stock: Opti
     return missing, reserved
 
 
+@with_planner_reads
 def market_listing_shortfall_by_type(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict[int, float]:
     """Shortfall only against the home/Jita market-*listing* pools
     (home_market_stock/jita_market_stock), WITHOUT backup_stock - the "must
@@ -3199,9 +3294,9 @@ def market_listing_shortfall_by_type(cfg: ProductionConfig = PRODUCTION_CONFIG) 
     lists."""
     manual_stock = storage.load_manual_stock(**production_excluded_kwargs())
     wanted: dict[int, float] = {}
-    for type_id, _name, backup_stock, home_market_stock, jita_market_stock in dynamic_targets.effective_stock_targets(cfg):
-        if not home_market_stock and not jita_market_stock:
-            continue
+    targets = [t for t in dynamic_targets.effective_stock_targets(cfg) if t[3] or t[4]]
+    _prefetch_planner_reads([t[0] for t in targets], cfg)
+    for type_id, _name, backup_stock, home_market_stock, jita_market_stock in targets:
         current_stock = _stock_on_hand(type_id, manual_stock, cfg)
         total = _total_missing(
             type_id, backup_stock, home_market_stock, jita_market_stock, current_stock, cfg,
@@ -3263,6 +3358,7 @@ class _PlanContext:
         priced_type_ids = list(_structural_material_closure(
             [t[0] for t in self.stock_targets] + list(extra_type_ids)))
         self.home = pricing.home_prices(cfg, priced_type_ids)
+        self.home_book_slow = getattr(self.home, "book_slow", False)
         # `hub_region_id` lets a caller with its own hub setting (Doctrine) price
         # its quotes against that hub instead of Production's (#222).
         self.jita = pricing.jita_prices(priced_type_ids, hub_region_id if hub_region_id is not None else cfg.hub_region_id)
@@ -3418,6 +3514,7 @@ def _reliability_fields(ctx) -> dict:
         "cost_indices_available": getattr(ctx, "cost_indices_available", True),
         "prices_available": getattr(ctx, "prices_available", True),
         "price_data_stale_hours": getattr(ctx, "price_data_stale_hours", None),
+        "home_book_slow": getattr(ctx, "home_book_slow", False),
         "adjusted_prices_missing": list(getattr(ctx, "adjusted_prices_missing", None) or []),
     }
 
@@ -4308,7 +4405,7 @@ def _stock_on_hand_at(type_id: int, location_id: int, cfg: ProductionConfig) -> 
         type_id, location_id, allowed_flags=cfg.stock_hangar_flags,
         exclude_intake_at_location_id=cfg.home_location_id)
     return (max(0.0, esi + _asset_lag_delta(type_id, location_id))
-            + storage.manual_stock_at_location(type_id, 0))
+            + _manual_stock_at(type_id, 0))
 
 
 class _ReadinessLedger:
@@ -5824,6 +5921,7 @@ def plan_asset_optimized(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
     return result
 
 
+@with_planner_reads
 def market_status(cfg: ProductionConfig = PRODUCTION_CONFIG) -> list[MarketStatusRow]:
     """Personal stock vs. backup target, and home/Jita market-listed stock
     (open sell order volume) vs. their own targets - see storage.stock_targets'
@@ -5843,17 +5941,17 @@ def market_status(cfg: ProductionConfig = PRODUCTION_CONFIG) -> list[MarketStatu
     # below would otherwise make a row vanish exactly when the page should
     # explain why it is 0. Empty set with the switch off.
     dynamic_ids = dynamic_targets.dynamic_type_ids(cfg)
-    for type_id, type_name, backup_target, home_target, jita_target in dynamic_targets.effective_stock_targets(cfg):
-        if not home_target and not jita_target and type_id not in dynamic_ids:
-            continue
+    targets = [t for t in dynamic_targets.effective_stock_targets(cfg) if t[3] or t[4] or t[0] in dynamic_ids]
+    _prefetch_planner_reads([t[0] for t in targets], cfg)
+    for type_id, type_name, backup_target, home_target, jita_target in targets:
         _, bp = classify_activity(type_id)
         backup_current = _current_stock(type_id, manual_stock, cfg, bp)
         home_listed = (
             _sell_order_qty_at_location(type_id, cfg.home_location_id)
             if cfg.home_location_id is not None else 0.0
-        ) + storage.manual_listed_stock_qty(type_id, "home")  # docs/MANUAL_TRACKING_PLAN.md phase 7, decision 7
+        ) + _manual_listed_qty(type_id, "home")
         jita_listed = (_sell_order_qty_in_region(type_id, _listing_region_id(cfg))
-                       + storage.manual_listed_stock_qty(type_id, "jita"))
+                       + _manual_listed_qty(type_id, "jita"))
         rows.append(MarketStatusRow(
             type_id=type_id, type_name=type_name,
             backup_target=backup_target, backup_current=backup_current,
@@ -5863,6 +5961,7 @@ def market_status(cfg: ProductionConfig = PRODUCTION_CONFIG) -> list[MarketStatu
     return rows
 
 
+@with_planner_reads
 def stock_value(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
     """Total ISK value of current stock (manual + ESI assets + incoming jobs,
     same _current_stock every stock target uses), priced by the Portfolio
@@ -5881,6 +5980,7 @@ def stock_value(cfg: ProductionConfig = PRODUCTION_CONFIG) -> dict:
     # recurses into materials).
     type_ids = [t[0] for t in stock_targets]
     prices = portfolio._priced(set(type_ids))
+    _prefetch_planner_reads(type_ids, cfg)
 
     total_value = 0.0
     priced_items = 0
@@ -6973,6 +7073,7 @@ def distribution_recommendations(build_list: list[BuildJobEntry] | list[AssetPla
     return rows
 
 
+@with_planner_reads
 def market_restock(cfg: ProductionConfig = PRODUCTION_CONFIG) -> list[MarketRestockRow]:
     """Stock targets with a home market target (home_market_stock) that C-J
     is short of, and which production structure holds the units to cover
@@ -7061,7 +7162,7 @@ def market_restock(cfg: ProductionConfig = PRODUCTION_CONFIG) -> list[MarketRest
         usable_home = max(0.0, at_home - reserve)
 
         listed = (_sell_order_qty_at_location(type_id, home)
-                  + storage.manual_listed_stock_qty(type_id, "home"))
+                  + _manual_listed_qty(type_id, "home"))
         short = max(0.0, home_target - listed - usable_home)
         pickups = {loc: q for loc, q in sources.items() if loc in pickup_locations and q > 0}
         if short <= 0 or not pickups:

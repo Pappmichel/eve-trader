@@ -7,6 +7,7 @@ export type PriceDataFlags = {
   cost_indices_available?: boolean
   prices_available?: boolean
   price_data_stale_hours?: number | null
+  home_book_slow?: boolean
   adjusted_prices_missing?: number[]
 }
 
@@ -24,12 +25,19 @@ export function PriceDataAlert({ flags }: { flags?: PriceDataFlags | null }) {
   const pricesMissing = flags.prices_available === false
   const staleHours = flags.price_data_stale_hours
   const stale = staleHours != null && staleHours > 0
-  if (!adjustedMissing && !indicesMissing && !pricesMissing && !stale && missingCount === 0) return null
+  if (!adjustedMissing && !indicesMissing && !pricesMissing && !stale && missingCount === 0 && !flags.home_book_slow) return null
   const nameById = new Map((names.data ?? []).map((o) => [o.type_id, o.type_name]))
   const shown = missingIds.slice(0, MAX_NAMES).map((id) => nameById.get(id) ?? `#${id}`)
 
   return (
     <Stack gap="xs">
+      {flags.home_book_slow && (
+        <Alert color="warn" variant="light" title="C-J prices from Goonmetrics">
+          ESI took too long to send the C-J order book, so this computation used Goonmetrics&apos; best
+          bid/ask for C-J instead of the volume-weighted order-book price. The book keeps loading in the
+          background; recompute in a minute for the usual prices.
+        </Alert>
+      )}
       {pricesMissing && (
         <Alert color="danger" variant="light" title="Market quotes are unavailable">
           Home and hub market quotes could not be fetched for this computation - the ISK totals

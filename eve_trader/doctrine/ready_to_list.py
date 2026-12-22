@@ -54,12 +54,14 @@ def _inside_another_item(row: dict, by_item: dict[int, dict]) -> bool:
 
 
 def counts(cfg: DoctrineConfig = DOCTRINE_CONFIG,
-           candidates: Optional[list] = None) -> Optional[dict[str, int]]:
+           candidates: Optional[list] = None,
+           asset_rows: Optional[list[dict]] = None) -> Optional[dict[str, int]]:
     """Assembled ships in the hangar that validate as valid or tolerable,
     pooled by fit identity (same as active contracts). None when no hangar is
     set, the hangar owner does not share assets with Doctrine, or that owner
     has no asset rows at all (not synced yet, or cleared as stale: unknown, not
-    an empty hangar). A hangar with nothing ready is 0."""
+    an empty hangar). A hangar with nothing ready is 0. `asset_rows`: the
+    `read_esi("assets", "doctrine")` result when the caller already has it."""
     from ..esi_data.access import is_shared, read_esi
     from . import engine
     from .models import ContractItemRow
@@ -73,7 +75,7 @@ def counts(cfg: DoctrineConfig = DOCTRINE_CONFIG,
         candidates = engine.load_match_candidates()
     identity_by_fitting = {c.fitting.fitting_id: engine._fit_identity(c) for c in candidates}
 
-    rows = read_esi("assets", "doctrine")
+    rows = read_esi("assets", "doctrine") if asset_rows is None else asset_rows
     owner_rows = [r for r in rows
                   if r.get("owner_type") == hangar.owner_type and r.get("owner_id") == hangar.owner_id]
     if not owner_rows:

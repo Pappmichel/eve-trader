@@ -51,7 +51,12 @@ def list_current_jobs(cfg: ProductionConfig = PRODUCTION_CONFIG) -> list[Industr
     # see pricing.home_prices/jita_prices' own docstrings for why callers
     # must scope type_ids explicitly now.
     product_type_ids = list({j[3] for j in jobs if j[3] is not None} | {m[1] for m in manual_jobs})
-    home = pricing.home_prices(cfg, product_type_ids)
+    # A value display, no decision: Goonmetrics' one-request price list is
+    # enough and spares this page ESI's 54-page book (user decision
+    # 2026-12-22). The book is the fallback.
+    home = pricing.goonmetrics_quotes(cfg.home_market, product_type_ids)
+    if not home:
+        home = pricing.home_prices(cfg, product_type_ids)
     # Output valuation, not buying: in best-hub mode use the Jita reference,
     # not whichever hub would be cheapest to buy from (#222).
     jita = {t: pricing.reference_quote(q) for t, q in pricing.jita_prices(product_type_ids).items()}

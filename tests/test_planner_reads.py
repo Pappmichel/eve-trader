@@ -224,3 +224,105 @@ def test_prefetch_type_categories_one_query(tenant, query_counter):
     for tid in products:
         storage.get_type_category(tid)
     assert query_counter["n"] == before2
+
+
+# -- bulk totals: same figures as the single-id readers, flat query count ----
+
+OTHER_LOCATION = 60008494
+REGION = 10000002
+
+
+def _seed_totals(products, other_owner=77):
+    for owner, name, base in ((CHAR_ID, "Alice", 10), (other_owner, "Mallory", 1000)):
+        storage.replace_assets("character_assets", [
+            row for i, tid in enumerate(products) for row in (
+                (base * 100 + 2 * i, tid, LOCATION, "Hangar", base + i, 0, name, False),
+                (base * 100 + 2 * i + 1, tid, OTHER_LOCATION, "Hangar", 3, 0, name, False))
+        ], owner_character_id=owner, owner_name=name)
+    for i, tid in enumerate(products):
+        storage.upsert_manual_stock(tid, 5.0 + i, LOCATION)
+        storage.upsert_manual_stock(tid, 2.0, 0)
+        if i % 2:
+            storage.upsert_manual_listed_stock(tid, "home", 4.0 + i)
+            storage.upsert_manual_listed_stock(tid, "jita", 7.0)
+
+
+def _all_figures(products, cfg):
+    copies = [t + 2 for t in products]
+    return {tid: (
+        engine._stock_at_location(tid, LOCATION, allowed_flags=("Hangar",), exclude_intake_at_location_id=LOCATION),
+        engine._stock_at_location(tid, LOCATION),
+        engine._stock_at_location(tid, OTHER_LOCATION),
+        engine._stock_on_hand_at(tid, LOCATION, cfg),
+        engine._manual_listed_qty(tid, "home"), engine._manual_listed_qty(tid, "jita"),
+        engine._sell_order_qty_at_location(tid, LOCATION), engine._sell_order_qty_in_region(tid, REGION),
+        engine._available_blueprint_copies(bp, None),
+    ) for tid, bp in zip(products, copies)}
+
+
+@pytest.fixture
+def _only_alice(monkeypatch):
+    monkeypatch.setattr(engine, "shared_production_owner_ids", lambda kind: ([CHAR_ID], []))
+
+
+def test_bulk_totals_equal_the_single_id_readers(tenant, cfg, _only_alice):
+    products = _seed_products(4)
+    _seed_totals(products)
+    with storage.connect() as conn:
+        for i, tid in enumerate(products[1:]):
+            for order, owner in ((100 + i, CHAR_ID), (200 + i, 77)):
+                conn.execute(
+                    "INSERT INTO character_sell_orders (order_id, type_id, location_id, region_id, volume_remain, "
+                    "owner_character_id) VALUES (?,?,?,?,?,?)", (order, tid, LOCATION, REGION, 6 + i, owner))
+            conn.execute(
+                "INSERT INTO character_blueprints (item_id, type_id, location_id, resolved_location_id, quantity, "
+                "material_efficiency, time_efficiency, runs, owner_character_id) VALUES (?,?,?,?,?,?,?,?,?)",
+                (300 + i, tid + 2, LOCATION, LOCATION, -2, 0, 0, 9 + i, CHAR_ID))
+    single = _all_figures(products, cfg)
+    with engine.planner_reads():
+        engine._prefetch_planner_reads(products, cfg)
+        bulk = _all_figures(products, cfg)
+    assert bulk == single
+    assert any(row[6] for row in single.values()) and any(row[8] for row in single.values())
+
+
+def test_bulk_totals_query_count_does_not_grow(tenant, cfg, query_counter, _only_alice):
+    def count(n):
+        products = _seed_products(n)
+        _seed_totals(products)
+        with engine.planner_reads():
+            engine._prefetch_planner_reads(products, cfg)
+            _all_figures(products[:1], cfg)
+            before = query_counter["n"]
+            _all_figures(products, cfg)
+            return query_counter["n"] - before
+
+    assert count(3) == count(30)
+
+
+def test_market_status_and_shortfall_query_count_does_not_grow(tenant, cfg, query_counter, monkeypatch):
+    def count(fn, n):
+        products = _seed_products(n)
+        targets = [(t, f"T{t}", 5.0, 20.0, 20.0) for t in products]
+        monkeypatch.setattr(engine.dynamic_targets, "effective_stock_targets", lambda _cfg, *a, **k: targets)
+        fn(cfg)  # SDE rows of the new products
+        before = query_counter["n"]
+        assert len(fn(cfg)) == n
+        return query_counter["n"] - before
+
+    for fn in (engine.market_status, engine.market_listing_shortfall_by_type):
+        assert count(fn, 25) <= count(fn, 3) + 2
+
+
+def test_invention_successes_by_type_equal_the_single_reader(tenant):
+    with storage.connect() as conn:
+        for job, product, runs, prob, status in ((1, 501, 10, 0.4, "active"), (2, 501, 5, None, "ready"),
+                                                 (3, 502, 7, None, "paused"), (4, 502, 9, 0.5, "delivered")):
+            conn.execute(
+                "INSERT INTO character_industry_jobs (job_id, product_type_id, activity_id, runs, probability, status, "
+                "owner_character_id) VALUES (?,?,8,?,?,?,?)", (job, product, runs, prob, status, CHAR_ID))
+    by_type = storage.esi_expected_invention_successes_by_type(owner_character_ids=[CHAR_ID], owner_corporation_ids=[])
+    for product in (501, 502, 503):
+        known, unknown = by_type.get(product, (0.0, 0.0))
+        assert known + unknown * 0.34 == pytest.approx(storage.esi_expected_invention_successes(
+            product, 0.34, owner_character_ids=[CHAR_ID], owner_corporation_ids=[]))

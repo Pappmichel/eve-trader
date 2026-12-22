@@ -150,3 +150,17 @@ middleware (not `BaseHTTPMiddleware`) that answers 413 `request_too_large` for
 an `/api/*` body over 1 MiB, declared by `Content-Length` or counted while
 streamed; it sits inside `RequestIdMiddleware` and outside
 `AccessGateMiddleware`. nginx's own body limit is separate (deployment).
+
+## Requests that can outlast nginx
+
+nginx ends a request after 60 s (`proxy_read_timeout`). Two mechanisms:
+
+- `pipeline_runner` for jobs of minutes: a row in `pipeline_runs`, one running
+  job per tenant, survives a page reload.
+- `api/deferred.py` for calls that are usually quick (Build and asset plan
+  refresh, character sync): the POST answers normally within 15 s, otherwise
+  202 `{"pending": run_id}`, and `<path>/status?run_id=` waits on
+  (`postDeferred` in `frontend/src/api/client.ts`). No per-tenant lock, so a
+  plan can run next to a contract sync. A second character sync joins the
+  running one; a second plan starts its own run, because settings may have
+  changed. Runs live in memory and are lost on a restart (400, start again).

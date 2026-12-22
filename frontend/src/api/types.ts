@@ -798,6 +798,7 @@ export interface AssetPlan {
   cost_indices_available?: boolean
   prices_available?: boolean
   price_data_stale_hours?: number | null
+  home_book_slow?: boolean
   // Recipe materials ESI has no adjusted price for (Job Cost understated).
   adjusted_prices_missing?: number[]
 }
@@ -850,6 +851,7 @@ export interface SpecialOrderComputeResult {
   cost_indices_available?: boolean
   prices_available?: boolean
   price_data_stale_hours?: number | null
+  home_book_slow?: boolean
   // Recipe materials ESI has no adjusted price for (Job Cost understated).
   adjusted_prices_missing?: number[]
 }
@@ -1227,6 +1229,7 @@ export interface ProductionPlan {
   cost_indices_available?: boolean
   prices_available?: boolean
   price_data_stale_hours?: number | null
+  home_book_slow?: boolean
   // Recipe materials ESI has no adjusted price for (Job Cost understated).
   adjusted_prices_missing?: number[]
   order_progress?: OrderProgressRow[]
@@ -1853,6 +1856,7 @@ export interface DoctrineStatus {
   contract_rollup: 'green' | 'yellow' | 'red' | 'gray'
   stockpile_rollup: 'green' | 'yellow' | 'red' | 'gray'
   fittings: FittingStatus[]
+  home_book_slow?: boolean
 }
 
 export interface FittingDetail {

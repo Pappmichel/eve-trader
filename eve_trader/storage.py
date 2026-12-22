@@ -2468,6 +2468,14 @@ def manual_stock_at_location(type_id: int, location_id: int) -> float:
     return row[0] if row else 0.0
 
 
+def manual_stock_at_location_by_type(location_id: int) -> dict[int, float]:
+    """manual_stock_at_location for every type with a row, in one query."""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT type_id, count FROM manual_stock WHERE location_id = ?", (location_id,)).fetchall()
+    return {r[0]: r[1] for r in rows}
+
+
 def manual_stock_at_location_bulk(type_ids: list[int], location_id: int) -> dict[int, float]:
     """manual_stock_at_location for many types in one query: {type_id: count}
     at `location_id`, 0.0 for a type with no row. Empty input is `{}` and
@@ -2630,6 +2638,18 @@ def manual_bpc_runs(bp_type_id: int, location_id: Optional[int] = None,
     return row[0] if row and row[0] is not None else 0.0
 
 
+def manual_bpc_runs_by_type(exclude_location_ids: Optional[list[int]] = None) -> dict[int, float]:
+    """manual_bpc_runs(type, None) for every type with a row, in one query."""
+    loc_clause, loc_params = _exclude_locations_clause(exclude_location_ids, "location_id")
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT blueprint_type_id, SUM(runs * quantity) FROM manual_owned_blueprints "
+            f"WHERE is_original = ?{loc_clause} GROUP BY blueprint_type_id",
+            (False, *loc_params),
+        ).fetchall()
+    return {r[0]: r[1] for r in rows if r[1] is not None}
+
+
 def manual_has_bpo_at_location(bp_type_id: int, location_id: int) -> bool:
     with connect() as conn:
         row = conn.execute(
@@ -2768,6 +2788,14 @@ def load_manual_listed_stock() -> dict[tuple[int, str], tuple[float, object]]:
             "SELECT type_id, market, quantity, updated_at FROM manual_listed_stock"
         ).fetchall()
     return {(type_id, market): (quantity, updated_at) for type_id, market, quantity, updated_at in rows}
+
+
+def manual_listed_stock_by_type(market: str) -> dict[int, float]:
+    """manual_listed_stock_qty for every type with a row, in one query."""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT type_id, quantity FROM manual_listed_stock WHERE market = ?", (market,)).fetchall()
+    return {r[0]: r[1] for r in rows}
 
 
 def manual_listed_stock_qty(type_id: int, market: str) -> float:
@@ -5722,6 +5750,24 @@ def sweep_unattributed_null_owner_ids() -> dict[str, int]:
     return deleted
 
 
+def sell_order_qty_by_type(*, location_id: Optional[int] = None, region_id: Optional[int] = None,
+                           owner_character_ids: Optional[list[int]] = None,
+                           owner_corporation_ids: Optional[list[int]] = None) -> dict[int, float]:
+    """sell_order_qty_at_location / sell_order_qty_in_region for every type
+    with an order there, in one query. Exactly one of the two places."""
+    if (location_id is None) == (region_id is None):
+        raise ValueError("sell_order_qty_by_type needs exactly one of location_id / region_id")
+    column, place = ("location_id", location_id) if region_id is None else ("region_id", region_id)
+    id_clause, id_params = _owner_id_clause("character_sell_orders", owner_character_ids, owner_corporation_ids)
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT type_id, COALESCE(SUM(volume_remain), 0) FROM character_sell_orders "
+            f"WHERE {column} = ?{id_clause} GROUP BY type_id",
+            (place, *id_params),
+        ).fetchall()
+    return {r[0]: r[1] for r in rows}
+
+
 def sell_order_qty_at_location(type_id: int, location_id: int,
                                 owner_character_ids: Optional[list[int]] = None,
                                 owner_corporation_ids: Optional[list[int]] = None) -> float:
@@ -6688,6 +6734,27 @@ def started_job_inputs_after_assets(
     }
 
 
+def delivered_inventions_after_blueprints_by_type(
+        owner_character_ids: Optional[list[int]] = None,
+        owner_corporation_ids: Optional[list[int]] = None,
+        exclude_location_ids: Optional[list[int]] = None) -> dict[int, float]:
+    """delivered_inventions_after_blueprints for every product, in one query."""
+    owner_clause, owner_params = _ledger_owner_clause(owner_character_ids, owner_corporation_ids)
+    loc_clause, loc_params = _exclude_locations_clause(exclude_location_ids, "j.output_location_id")
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT j.product_type_id, COALESCE(SUM(COALESCE(j.successful_runs, 0)), 0) "
+            "FROM ledger_industry_jobs j "
+            "JOIN esi_freshness f ON f.owner_type = j.owner_type AND f.owner_id = j.owner_id "
+            "AND f.data_kind = 'blueprints' "
+            "WHERE j.activity_id = 8 AND j.status = 'delivered' "
+            "AND j.completed_date > COALESCE(f.data_as_of, f.last_success_at)"
+            f"{owner_clause}{loc_clause}{_NOT_IN_JOB_SNAPSHOT} GROUP BY j.product_type_id",
+            (*owner_params, *loc_params),
+        ).fetchall()
+    return {r[0]: float(r[1] or 0) for r in rows}
+
+
 def delivered_inventions_after_blueprints(
         product_type_id: int,
         owner_character_ids: Optional[list[int]] = None,
@@ -6713,6 +6780,32 @@ def delivered_inventions_after_blueprints(
             (product_type_id, *owner_params, *loc_params),
         ).fetchone()
     return float(row[0] or 0)
+
+
+def esi_expected_invention_successes_by_type(
+        owner_character_ids: Optional[list[int]] = None,
+        owner_corporation_ids: Optional[list[int]] = None,
+        exclude_location_ids: Optional[list[int]] = None) -> dict[int, tuple[float, float]]:
+    """esi_expected_invention_successes for every product in one query per
+    table: {product_type_id: (expected successes of jobs with a known
+    probability, runs of jobs without one)}. The caller applies its own
+    fallback probability to the second figure."""
+    loc_clause, loc_params = _exclude_locations_clause(exclude_location_ids, "output_location_id")
+    out: dict[int, tuple[float, float]] = {}
+    with connect() as conn:
+        for table in ("character_industry_jobs", "corp_industry_jobs"):
+            id_clause, id_params = _owner_id_clause(table, owner_character_ids, owner_corporation_ids)
+            rows = conn.execute(
+                "SELECT product_type_id, COALESCE(SUM(runs * probability), 0), "
+                f"COALESCE(SUM(runs) FILTER (WHERE probability IS NULL), 0) FROM {table} "
+                "WHERE activity_id = 8 AND status IN ('active', 'paused', 'ready')"
+                f"{id_clause}{loc_clause} GROUP BY product_type_id",
+                (*id_params, *loc_params),
+            ).fetchall()
+            for type_id, known, unknown_runs in rows:
+                before = out.get(type_id, (0.0, 0.0))
+                out[type_id] = (before[0] + float(known), before[1] + float(unknown_runs))
+    return out
 
 
 def esi_expected_invention_successes(product_type_id: int, fallback_probability: float,
@@ -7487,6 +7580,31 @@ def list_blueprint_copies(type_id: int,
         ).fetchall()
         groups.extend((int(me or 0), int(runs), int(qty)) for me, runs, qty in rows)
     return groups
+
+
+def available_blueprint_copies_by_type(tables: tuple[str, str] = ("character_blueprints", "corp_blueprints"),
+                                       owner_character_ids: Optional[list[int]] = None,
+                                       owner_corporation_ids: Optional[list[int]] = None,
+                                       exclude_location_ids: Optional[list[int]] = None,
+                                       exclude_hangar: Optional[ExcludedHangar] = None) -> dict[int, float]:
+    """available_blueprint_copies(type, None) for every type with a copy: same
+    filters, one query per table instead of one per type and table."""
+    flag_placeholders = ",".join("?" * len(NON_STOCK_LOCATION_FLAGS))
+    loc_clause, loc_params = _exclude_locations_clause(exclude_location_ids)
+    totals: dict[int, float] = {}
+    with connect() as conn:
+        for table in tables:
+            id_clause, id_params = _owner_id_clause(table, owner_character_ids, owner_corporation_ids)
+            hangar_clause, hangar_params = _exclude_hangar_blueprint_clause(table, exclude_hangar)
+            rows = conn.execute(
+                f"SELECT type_id, COALESCE(SUM(runs), 0) FROM {table} WHERE runs > 0 "
+                f"AND (location_flag IS NULL OR location_flag NOT IN ({flag_placeholders}))"
+                f"{id_clause}{loc_clause}{hangar_clause} GROUP BY type_id",
+                (*NON_STOCK_LOCATION_FLAGS, *id_params, *loc_params, *hangar_params),
+            ).fetchall()
+            for type_id, runs in rows:
+                totals[type_id] = totals.get(type_id, 0.0) + runs
+    return totals
 
 
 def has_bpo_at_location(type_id: int, location_id: int,
@@ -8479,6 +8597,12 @@ def get_blueprint_skills(blueprint_type_id: int, activity_id: int) -> list[tuple
     what a character has actually trained - constants.SPECIALIST_TIME_SKILLS'
     own per-level percentage is applied against ProductionConfig.
     specialist_skill_level, not this column). Cached - see get_sde_type."""
+    key = (blueprint_type_id, activity_id)
+    loaded = _recipe_index_complete
+    if key in _blueprint_skills_rows:
+        return _blueprint_skills_rows[key]
+    if loaded:
+        return []
     with connect() as conn:
         return conn.execute(
             "SELECT skill_type_id, level FROM sde_blueprint_skills "
@@ -8669,6 +8793,10 @@ _blueprint_for_product_rows: dict[int, Optional[tuple]] = {}
 _blueprint_materials_rows: dict[tuple[int, int], list[tuple[int, float]]] = {}
 _blueprint_time_rows: dict[tuple[int, int], Optional[float]] = {}
 _invention_candidates_rows: dict[int, tuple[int, ...]] = {}
+# Filled by load_recipe_index only (never by prefetch_recipes).
+_blueprint_skills_rows: dict[tuple[int, int], list[tuple[int, int]]] = {}
+# {source blueprint: {invented blueprint: (base runs, base probability)}}, products ascending.
+_invention_outcome_rows: dict[int, dict[int, tuple[float, Optional[float]]]] = {}
 
 _BLUEPRINT_FOR_PRODUCT_SQL = (
     "SELECT p.product_type_id, p.blueprint_type_id, p.activity_id, p.quantity FROM sde_blueprint_products p "
@@ -8738,6 +8866,25 @@ def _fetch_invention_candidates(conn, product_ids: Optional[list[int]]) -> dict[
     return {pid: tuple(sources) for pid, sources in grouped.items()}
 
 
+def _fetch_all_blueprint_skills(conn) -> dict[tuple[int, int], list[tuple[int, int]]]:
+    grouped: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    for blueprint_id, activity_id, skill_id, level in conn.execute(
+            "SELECT blueprint_type_id, activity_id, skill_type_id, level FROM sde_blueprint_skills").fetchall():
+        grouped.setdefault((blueprint_id, activity_id), []).append((skill_id, level))
+    return grouped
+
+
+def _fetch_all_invention_outcomes(conn) -> dict[int, dict[int, tuple[float, Optional[float]]]]:
+    grouped: dict[int, dict[int, tuple[float, Optional[float]]]] = {}
+    for source_id, product_id, runs, probability in conn.execute(
+            "SELECT p.blueprint_type_id, p.product_type_id, p.quantity, prob.probability "
+            "FROM sde_blueprint_products p LEFT JOIN sde_invention_probability prob "
+            "  ON prob.t1_blueprint_type_id = p.blueprint_type_id AND prob.product_type_id = p.product_type_id "
+            "WHERE p.activity_id = 8 ORDER BY p.blueprint_type_id, p.product_type_id").fetchall():
+        grouped.setdefault(source_id, {}).setdefault(product_id, (runs, probability))
+    return grouped
+
+
 def _reset_recipe_sidecar(rows: dict) -> None:
     global _recipe_generation, _recipe_index_complete
     with _recipe_lock:
@@ -8762,6 +8909,7 @@ _install_recipe_cache_clear(get_blueprint_for_product, _blueprint_for_product_ro
 _install_recipe_cache_clear(get_blueprint_materials, _blueprint_materials_rows)
 _install_recipe_cache_clear(get_blueprint_time, _blueprint_time_rows)
 _install_recipe_cache_clear(find_invention_recipe_candidates_by_product_type_id, _invention_candidates_rows)
+_install_recipe_cache_clear(get_blueprint_skills, _blueprint_skills_rows)
 
 
 def _recipe_type_ids() -> list[int]:
@@ -8839,7 +8987,7 @@ def prefetch_recipes(product_type_ids: Iterable[int]) -> None:
 
 def load_recipe_index() -> None:
     """Loads every Manufacturing/Reaction recipe (blueprint per product,
-    materials, times, invention sources) in four queries and marks the index
+    materials, times, skills, invention sources and outcomes) in six queries and marks the index
     complete: from then on an unknown id is answered without a query. One
     loader at a time (a second caller waits, then finds it done); an SDE apply
     waits for a running load and then resets the flag."""
@@ -8852,6 +9000,8 @@ def load_recipe_index() -> None:
             materials = _fetch_blueprint_materials(conn, None)
             times = _fetch_blueprint_times(conn, None)
             candidates = _fetch_invention_candidates(conn, None)
+            skills = _fetch_all_blueprint_skills(conn)
+            outcomes = _fetch_all_invention_outcomes(conn)
         _blueprint_for_product_rows.clear()
         _blueprint_for_product_rows.update(products)
         _blueprint_materials_rows.clear()
@@ -8860,12 +9010,16 @@ def load_recipe_index() -> None:
         _blueprint_time_rows.update(times)
         _invention_candidates_rows.clear()
         _invention_candidates_rows.update(candidates)
+        _blueprint_skills_rows.clear()
+        _blueprint_skills_rows.update(skills)
+        _invention_outcome_rows.clear()
+        _invention_outcome_rows.update(outcomes)
         _recipe_index_complete = True  # last: readers check it before the dicts
 
 
 def warm_sde_caches() -> dict[str, int]:
     """Server-start warm-up (api/app.py, background thread): the whole recipe
-    index plus the SDE type rows of every type a recipe mentions, so the first
+    index plus the SDE type and category rows of every type a recipe mentions, so the first
     planner run after a restart does not pay thousands of one-row queries. SDE
     tables are global, so DEFAULT_TENANT_ID is only the connection's scope.
     Returns row counts for the log."""
@@ -8874,6 +9028,7 @@ def warm_sde_caches() -> dict[str, int]:
         type_ids = _recipe_type_ids()
         for start in range(0, len(type_ids), 5000):
             get_sde_types_bulk(type_ids[start:start + 5000])
+            prefetch_type_categories(type_ids[start:start + 5000])
     return {
         "recipes": len(_blueprint_for_product_rows),
         "materials": len(_blueprint_materials_rows),
@@ -8899,7 +9054,24 @@ def get_invention_recipe(t1_blueprint_type_id: int, product_type_id: Optional[in
     candidate evaluated for the same t1_blueprint_type_id (~12x per Tech
     II/III item), so plan_production's Buy/Build-list computation re-ran
     its 4 queries thousands of times for data that never changes between
-    decryptor choices. Profiled live: ~2100 calls/~8s of a ~39s run."""
+    decryptor choices. Profiled live: ~2100 calls/~8s of a ~39s run.
+    Answered from the recipe index once load_recipe_index has run."""
+    with _recipe_lock:  # one consistent view: an SDE apply resets the index under this lock
+        if _recipe_index_complete:
+            outcomes = _invention_outcome_rows.get(t1_blueprint_type_id) or {}
+            if product_type_id is None:
+                product_type_id = next(iter(outcomes), None)
+            if product_type_id not in outcomes:
+                return None
+            base_runs, probability = outcomes[product_type_id]
+            key = (t1_blueprint_type_id, 8)
+            return {
+                "product_type_id": product_type_id,
+                "base_runs": base_runs,
+                "base_probability": probability,
+                "job_time": _blueprint_time_rows.get(key),
+                "datacores": _blueprint_materials_rows.get(key, []),
+            }
     with connect() as conn:
         if product_type_id is None:
             product = conn.execute(

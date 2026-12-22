@@ -159,7 +159,7 @@ def test_complete_index_answers_unknown_ids_without_a_query(tenant, queries):
     finished = _seed_chain(4)
     queries["n"] = 0
     storage.load_recipe_index()
-    assert queries["n"] == 4
+    assert queries["n"] == 6
     queries["n"] = 0
     assert storage.get_blueprint_for_product(123456789) is None
     assert storage.get_blueprint_materials(123456789, 1) == []
@@ -189,7 +189,7 @@ def test_index_load_is_serialised_across_threads(tenant, queries):
     for t in threads:
         t.join()
     assert errors == []
-    assert queries["n"] == 4  # one loader, five waiters that found it complete
+    assert queries["n"] == 6  # one loader, five waiters that found it complete
 
 
 def test_complete_index_equals_per_item_lookups(tenant):
@@ -207,6 +207,46 @@ def test_complete_index_equals_per_item_lookups(tenant):
     storage.find_invention_recipe_candidates_by_product_type_id.cache_clear()
     storage.load_recipe_index()
     assert _read_everything(ids) == expected
+
+
+def _seed_invention():
+    """Source 700 invents 710 and 720 (listed out of order), 701 has no probability row."""
+    _empty_sde(
+        types=[_type(t, f"T{t}") for t in (700, 701, 710, 720, 730, MIN_A)],
+        blueprint_products=[(700, 8, 720, 10.0), (700, 8, 710, 1.0), (701, 8, 730, 3.0)],
+        invention_probability=[(700, 710, 0.34), (700, 720, 0.26)],
+        blueprint_time=[(700, 8, 6300.0)],
+        blueprint_materials=[(700, 8, MIN_A, 2)],
+        blueprint_skills=[(700, 8, 3380, 1), (700, 1, 3380, 3), (700, 1, 11433, 4)])
+
+
+def _read_invention():
+    recipes = {(src, out): storage.get_invention_recipe(src, out)
+               for src, out in ((700, None), (700, 710), (700, 720), (700, 999), (701, 730), (702, None))}
+    skills = {key: sorted(storage.get_blueprint_skills(*key)) for key in ((700, 1), (700, 8), (701, 1))}
+    return recipes, skills
+
+
+def test_invention_and_skills_from_the_index_equal_the_single_lookups(tenant, queries):
+    _seed_invention()
+    expected = _read_invention()
+    assert expected[0][(700, None)]["product_type_id"] == 710
+    storage.get_invention_recipe.cache_clear()
+    storage.get_blueprint_skills.cache_clear()
+    storage.load_recipe_index()
+    before = queries["n"]
+    assert _read_invention() == expected
+    assert queries["n"] == before
+
+
+def test_replace_sde_data_resets_the_invention_index(tenant):
+    _seed_invention()
+    storage.load_recipe_index()
+    assert storage.get_invention_recipe(700, 710) is not None
+    assert storage.get_blueprint_skills(700, 1)
+    _empty_sde()
+    assert storage.get_invention_recipe(700, 710) is None
+    assert storage.get_blueprint_skills(700, 1) == []
 
 
 # -- published / tie-break behaviour ---------------------------------------

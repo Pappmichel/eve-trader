@@ -10,7 +10,7 @@ class FakeClient:
     def character_orders(self, character_id, auth_role):
         return self._orders
 
-    def structure_orders_raw(self, structure_id, auth_role):
+    def structure_orders_raw(self, structure_id, auth_role, allow_stale=True):
         return self._structure_orders
 
 

@@ -56,8 +56,6 @@ _EXCLUDED = {
 _KNOWN_500 = {
     ("POST", "/api/production/manual-build-buy"):
         "an unknown decision reaches storage's bare `assert decision in (Build, Buy)`",
-    ("POST", "/api/trading/universe/build"):
-        "ESIError while ESI is unreachable is not mapped to a 400/502",
 }
 
 

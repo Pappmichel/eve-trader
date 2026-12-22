@@ -360,7 +360,10 @@ def do_get_fee_suggestions(cfg: TradingConfig = TRADING_CONFIG) -> dict:
 
 def do_build_universe(cfg: TradingConfig = TRADING_CONFIG) -> dict:
     client = ESIClient(cfg)
-    candidates = candidate_discovery.build_candidate_universe(client)
+    try:
+        candidates = candidate_discovery.build_candidate_universe(client)
+    except ESIError as e:  # only without a loaded SDE, which is read first
+        raise ActionError(f"Could not load the market groups from ESI ({e}). Try again later.") from e
     storage.save_candidate_universe(candidates, now_ts(), table="candidate_universe")
     return {"count": len(candidates)}
 

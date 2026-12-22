@@ -100,6 +100,27 @@ async function request<TResp>(path: string, init?: RequestInit): Promise<TResp> 
 const get = <TResp>(path: string) => request<TResp>(path)
 const post = <TResp>(path: string, body?: unknown) =>
   request<TResp>(path, { method: 'POST', body: body ? JSON.stringify(body) : undefined })
+// For routes that can outlast nginx's 60 s: the server answers 202
+// {pending: run_id} when a run takes longer, and <path>/status waits on
+// (eve_trader/api/deferred.py). Resolves with the final result either way.
+const postDeferred = async <TResp>(path: string): Promise<TResp> => {
+  const [base, query] = path.split('?')
+  let result = await post<TResp | { pending: string }>(path)
+  let failures = 0
+  while (result && typeof result === 'object' && 'pending' in result) {
+    const statusUrl = `${base}/status?run_id=${encodeURIComponent(result.pending)}${query ? `&${query}` : ''}`
+    try {
+      result = await get<TResp | { pending: string }>(statusUrl)
+      failures = 0
+    } catch (err) {
+      // The run goes on without us; only a real answer from the app ends it.
+      const lost = !(err instanceof ApiError) || [429, 502, 503, 504].includes(err.status)
+      if (!lost || ++failures >= 5) throw err
+      await new Promise((resolve) => setTimeout(resolve, 2000))
+    }
+  }
+  return result as TResp
+}
 const put = <TResp>(path: string, body?: unknown) =>
   request<TResp>(path, { method: 'PUT', body: body ? JSON.stringify(body) : undefined })
 const patch = <TResp>(path: string, body?: unknown) =>
@@ -442,10 +463,10 @@ export const productionApi = {
     }),
 
   refreshPlan: () =>
-    post<{ stock_targets: number; missing_types: number; buy_entries: number; build_jobs: number }>(
+    postDeferred<{ stock_targets: number; missing_types: number; buy_entries: number; build_jobs: number }>(
       '/api/production/plan/refresh',
     ),
-  refreshAssetPlan: () => post<{ jobs: number }>('/api/production/asset-plan/refresh'),
+  refreshAssetPlan: () => postDeferred<{ jobs: number }>('/api/production/asset-plan/refresh'),
 
   specialOrders: (status?: 'open' | 'done') =>
     get<T.SpecialOrder[]>(`/api/production/special-orders${status ? `?status=${status}` : ''}`),
@@ -1008,7 +1029,7 @@ export const charactersApi = {
     ),
   addStart: () => get<{ url: string }>('/api/characters/add/start'),
   sync: (toolKey?: string) =>
-    post<Record<string, unknown>>(
+    postDeferred<Record<string, unknown>>(
       toolKey ? `/api/characters/sync?tool_key=${encodeURIComponent(toolKey)}` : '/api/characters/sync',
     ),
   checkCorporationRoles: () =>

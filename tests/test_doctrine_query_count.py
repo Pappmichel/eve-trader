@@ -174,3 +174,39 @@ def test_load_fitting_items_bulk_matches_single_loads(tenant):
 
     assert bulk == {a: storage.load_fitting_items(a), b: storage.load_fitting_items(b), empty: []}
     assert storage.load_fitting_items_bulk([]) == {}
+
+
+def test_statuses_share_reads_across_doctrines_and_match_single_calls(tenant, monkeypatch):
+    """The overview reads assets, contracts and home prices once however many
+    doctrines there are, and each doctrine reads the same as on its own."""
+    _stub_external(monkeypatch)
+    for n in (2, 3, 4):
+        _seed(n)
+    # Stock differs per type, so a doctrine given another one's stock would show.
+    monkeypatch.setattr(storage, "esi_stock_from_asset_rows",
+                        lambda rows, type_ids, location_id, **k: {t: float(t % 7) for t in type_ids})
+    rows = storage.list_doctrines()
+    single = [engine.doctrine_status(row, DoctrineConfig()) for row in rows]
+
+    calls = {"assets": 0, "home": 0, "contracts": 0}
+    real_home, real_contracts = engine.production_pricing.home_prices, storage.list_doctrine_contracts
+
+    def _assets(*a, **k):
+        calls["assets"] += 1
+        return [{"type_id": MODULES[0]}]
+
+    def _home(cfg, type_ids):
+        calls["home"] += 1
+        return real_home(cfg, type_ids)
+
+    def _contracts(*a, **k):
+        calls["contracts"] += 1
+        return real_contracts(*a, **k)
+
+    monkeypatch.setattr(engine, "read_esi", _assets)
+    monkeypatch.setattr(engine.production_pricing, "home_prices", _home)
+    monkeypatch.setattr(storage, "list_doctrine_contracts", _contracts)
+    together = engine.doctrine_statuses(rows, DoctrineConfig())
+
+    assert together == single
+    assert calls == {"assets": 1, "home": 1, "contracts": 1}

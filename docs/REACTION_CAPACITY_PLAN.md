@@ -315,8 +315,8 @@ and far above the raw-input and fee share of a reaction product's value. W2
 purchases of reaction products are capped at the first solve's like W1's, so a
 W2 fill never buys one. The second solve first fixes need shorts at 0 (the
 first solve covered the need within the same caps; free penalised shorts let
-HiGHS' heuristics run into the time limit) and uses `mip_rel_gap` 5e-4 (the
-open-buffer value dominates its objective). The chaining probe fixes `bshort2`
+HiGHS' heuristics run into the time limit) and uses the same `mip_rel_gap` 1e-4
+as every other solve (5e-4 until 2026-12-21, see "Solver speed"). The chaining probe fixes `bshort2`
 like the other shorts, and products with buffer demand only get no chaining
 row. Defer applies to need only, W2's backlog base excludes the buffer, and
 post-processing buys only what the need requires. The plan reports
@@ -361,6 +361,42 @@ limit 10 s; time-limit status is reported). A solve with shorts or slot
 slack is repeated with those fixed and priced at 0, so penalties do not
 widen the gap. When the MIP stops early, the LP rounded to whole jobs
 replaces the incumbent if it is cheaper.
+
+**Solver speed (2026-12-21).** On production the buffer solve ran into the 10 s
+time limit every time, so the plan depended on machine speed. The best plan was
+found late and the bound closed slowly, for two reasons, both in how the model
+was written:
+- *Integer columns without an upper bound.* `jobs[r,1]` and `new_formulas[r]`
+  had none, and HiGHS spent seconds generating cuts at the root node. They now
+  get one from the most runs that can still be of use (`_useful_run_caps`:
+  demand of both windows, carry credit and what consuming recipes can take, minus
+  stock; W1 also limited by inputs on hand plus allowed purchases). More than
+  that only costs inputs and fees, so no better plan is cut off. The bounds are
+  small whole numbers; above 1e6 none is set (1e10 once hung HiGHS on aarch64).
+- *Scaling.* Units run to tens of millions while a job is 1. The buffer solve
+  measures every column in whole jobs and money in M ISK (`_scaled_milp`,
+  powers of two, so no rounding). Its tolerances then mean a share of a job, so
+  the found job and formula counts are fixed and the original model is solved
+  once more as an LP for the plan itself.
+
+The formulation is otherwise unchanged. Measured on 15 synthetic layers (47-78
+recipes, 190-205 slots, x86): buffer solve 1.4-7.3 s before, 0.6-3.9 s now (two
+layers got slower, by 0.6 and 1.2 s, partly for the tighter gap); distance to a
+reference solved to 1e-6 at most 145 M ISK before, 27 M now (0.14 of an average
+slot's buffer value). Harder synthetic layers that needed 10 s and more before
+take 4-7 s. The time limit stays as a safety net only.
+
+The solve without buffer gets only a loose bound, on `new_formulas` (at least
+the slot count), and no scaling. It has several equally cheap plans that differ
+in how much is made or bought in W1 for W2, and its purchases are the caps of
+the buffer solve. Tight bounds moved it to plans that make in W1 what only W2
+needs; the loose one keeps the usual plan and still cuts most of the time. Which
+of the tied plans is returned remains HiGHS' choice, as before.
+
+`solve_cached` also shares solutions between plan contexts by the full content
+of (layer, window) (`_solve_shared`): the Build List and the asset plan pose the
+same problem. `solve` is a pure function, so there is nothing to invalidate;
+failed and time-limited results are not kept.
 
 **Output:** W1 per recipe the jobs, runs per job, units and formulas to buy;
 per product the units bought now (including purchases that feed W2);
