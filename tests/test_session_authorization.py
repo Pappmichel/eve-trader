@@ -445,6 +445,9 @@ def test_cookie_without_iat_ms_keeps_the_whole_second_rule(monkeypatch, _apply_a
     tenant_id = storage.create_tenant("A")
     storage.add_tenant_registry_entry(tenant_id, 11, character_name="A")
     storage.set_tool_grant(11, "trading", tenant_id)
+    # Cookie and revocation must fall into the same second, whatever the clock says.
+    if time.time() % 1 > 0.5:
+        time.sleep(1.001 - time.time() % 1)
     cookies = _legacy_cookie(11, tenant_id)
     time.sleep(0.01)
     storage.revoke_sessions_for_character(11)
