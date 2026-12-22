@@ -256,6 +256,7 @@ def test_corp_order_role_failure_does_not_block_corp_asset_role_success(monkeypa
 
 def _stub_unlisted_esi(monkeypatch, characters, assets_by_char, orders_by_char=None):
     monkeypatch.setattr(actions.esi_sync, "list_shared_producer_characters", lambda: characters)
+    monkeypatch.setattr(actions.esi_sync, "list_capability_characters", lambda key: [])
     monkeypatch.setattr(TokenManager, "__init__", lambda self, *a, **kw: None)
     monkeypatch.setattr(storage, "get_sde_type", lambda type_id: (type_id, 0, f"Item {type_id}"))
     orders_by_char = orders_by_char or {}
@@ -411,3 +412,36 @@ def test_slow_book_leaves_the_volume_empty_but_not_the_list(monkeypatch, tenant)
 
     assert [(r["type_id"], r["sell_volume"]) for r in result["rows"]] == [(1, None)]
     assert result["home_book_slow"] is True
+
+
+@pg_helpers.postgres_required()
+def test_listed_volume_comes_from_the_first_character_that_may_read_the_book(monkeypatch, tenant):
+    from eve_trader.esi_client import ESIStatusError, OrderStats
+    cfg = ProductionConfig(home_location_id=HOME_LOCATION_ID)
+    monkeypatch.setattr(storage, "load_stock_targets", lambda: [(1, "No Order At All", 0, 50, None)])
+    monkeypatch.setattr(actions.esi_sync, "list_shared_producer_characters",
+                        lambda: [("producer:1", 1, "No market scope")])
+    monkeypatch.setattr(actions.esi_sync, "list_capability_characters",
+                        lambda key: [("esi:2", 2, "No docking"), ("esi:3", 3, "Reader")])
+    monkeypatch.setattr(TokenManager, "__init__", lambda self, *a, **kw: None)
+    monkeypatch.setattr(ESIClient, "character_assets", lambda self, character_id, auth_role: [
+        _asset(1, 1, 100, HOME_LOCATION_ID)])
+    monkeypatch.setattr(ESIClient, "character_orders", lambda self, character_id, auth_role: [])
+    monkeypatch.setattr(ESIClient, "character_public_info", lambda self, character_id: {"corporation_id": 500})
+    monkeypatch.setattr(ESIClient, "corporation_assets", lambda self, corporation_id, auth_role: [])
+    monkeypatch.setattr(ESIClient, "corporation_orders", lambda self, corporation_id, auth_role: [])
+    asked = []
+
+    def stats(self, structure_id, type_ids, auth_role, max_wait=None):
+        asked.append(auth_role)
+        if auth_role != "esi:3":
+            raise ESIStatusError(403, "Market access denied")
+        return {1: OrderStats(sell_percentile=10.0, sell_volume=42.0, buy_percentile=9.0, buy_volume=1.0)}
+
+    monkeypatch.setattr(ESIClient, "structure_order_stats_bulk", stats)
+    _stub_unlisted_margin(monkeypatch)
+
+    rows = actions.do_unlisted_stock(cfg)["rows"]
+
+    assert [r.sell_volume for r in rows] == [42.0]
+    assert asked == ["esi:2", "esi:3"]
