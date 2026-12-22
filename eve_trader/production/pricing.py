@@ -6,15 +6,17 @@ the actual HTTP calls this wraps.
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import logging
 from dataclasses import dataclass
-from typing import Optional
+from typing import Iterator, Optional
 
 import requests
 
 from .. import hubs
 from ..config import TRADING_CONFIG
-from ..esi_client import ESIClient, ESIError
+from ..esi_client import ESIBookSlow, ESIClient, ESIError
 from ..goonmetrics_client import CurrentPrice, GoonmetricsClient
 from . import jita_price_cache
 from .config import PRODUCTION_CONFIG, ProductionConfig
@@ -22,6 +24,38 @@ from .config import PRODUCTION_CONFIG, ProductionConfig
 log = logging.getLogger("eve_trader.production.pricing")
 
 JITA_MARKET = "jita"
+
+
+# How long an interactive list waits for ESI's C-J book before it takes
+# Goonmetrics' quotes for that run (user decision 2026-12-22: one hanging page
+# of the 54 held a plan past nginx's 60 s).
+BOOK_WAIT_SECONDS = 8.0
+_book_wait: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
+    "production_book_wait", default=None)
+
+
+@contextlib.contextmanager
+def limited_book_wait() -> Iterator[None]:
+    """Inside this block home_prices gives up on a slow ESI book after
+    BOOK_WAIT_SECONDS. Opt-in, for results that are only shown: values that
+    are stored for good (ledger, dynamic targets, wealth) must wait for the
+    real book instead of keeping a substitute price."""
+    token = _book_wait.set(BOOK_WAIT_SECONDS)
+    try:
+        yield
+    finally:
+        _book_wait.reset(token)
+
+
+def book_wait() -> Optional[float]:
+    """The active limit for a live C-J book read; None = no limit."""
+    return _book_wait.get()
+
+
+class HomePrices(dict):
+    """home_prices' result. `book_slow`: Goonmetrics quotes, because ESI's
+    book did not arrive within the limit."""
+    book_slow = False
 
 
 @dataclass(frozen=True)
@@ -114,9 +148,14 @@ def home_prices(cfg: ProductionConfig, type_ids: list[int]) -> dict[int, Current
     wasted multi-megabyte download on the (expected-common) success path,
     and because eagerly calling it regardless of cfg.home_location_id would
     make a real network request even when the caller only wanted the
-    Goonmetrics side deliberately skipped."""
+    Goonmetrics side deliberately skipped.
+
+    Under limited_book_wait() a book slower than the limit is replaced by
+    the Goonmetrics quotes as well (HomePrices.book_slow). Without any
+    Goonmetrics quote the book is waited for after all."""
     if not type_ids:
         return {}
+    wait = book_wait()
     if cfg.home_location_id is not None:
         from . import esi_sync  # local import: avoids a module-level esi_sync<->pricing cycle
         from ..auth import TokenManager
@@ -131,7 +170,22 @@ def home_prices(cfg: ProductionConfig, type_ids: list[int]) -> dict[int, Current
             # same character.
             for role, _character_id, _name in esi_sync.list_capability_characters("structure_market_book"):
                 try:
-                    stats = esi_client.structure_order_stats_bulk(cfg.home_location_id, type_ids, auth_role=role)
+                    if wait is None:
+                        stats = esi_client.structure_order_stats_bulk(cfg.home_location_id, type_ids, auth_role=role)
+                    else:
+                        stats = esi_client.structure_order_stats_bulk(
+                            cfg.home_location_id, type_ids, auth_role=role, max_wait=wait)
+                except ESIBookSlow:
+                    quotes = HomePrices(_goonmetrics_prices(cfg.home_market, type_ids) if cfg.home_market else {})
+                    if quotes:
+                        log.warning("The C-J book took longer than %g s; using Goonmetrics quotes for this run", wait)
+                        quotes.book_slow = True
+                        return quotes
+                    try:
+                        stats = esi_client.structure_order_stats_bulk(
+                            cfg.home_location_id, type_ids, auth_role=role)
+                    except ESIError:
+                        continue
                 except ESIError:
                     continue
                 return _from_order_stats(stats, type_ids)

@@ -49,7 +49,7 @@ def test_start_returns_run_id_and_result_rows_are_json_able(monkeypatch, tenant)
     row = UnlistedStockRow(type_id=205, type_name="Nova Cruise Missile", stock_quantity=50.0,
                            sell_volume=12.0, margin=0.25, doctrine_shortfall=None,
                            doctrine_names=["Ishtars"], production_needed=7.0)
-    monkeypatch.setattr(actions, "do_unlisted_stock", lambda cfg=None: {"rows": [row]})
+    monkeypatch.setattr(actions, "do_unlisted_stock", lambda cfg=None: {"rows": [row], "home_book_slow": False})
 
     started = actions.do_start_unlisted_stock()
     assert started["status"] == "running" and started["run_id"]
@@ -61,13 +61,13 @@ def test_start_returns_run_id_and_result_rows_are_json_able(monkeypatch, tenant)
         "type_id": 205, "type_name": "Nova Cruise Missile", "stock_quantity": 50.0,
         "sell_volume": 12.0, "margin": 0.25, "doctrine_shortfall": None,
         "doctrine_names": ["Ishtars"], "production_needed": 7.0,
-    }]}
+    }], "home_book_slow": False}
 
 
 def test_second_start_while_running_is_a_conflict(monkeypatch, tenant):
     _allow_start(monkeypatch)
     release = threading.Event()
-    monkeypatch.setattr(actions, "do_unlisted_stock", lambda cfg=None: release.wait(20) and {"rows": []})
+    monkeypatch.setattr(actions, "do_unlisted_stock", lambda cfg=None: release.wait(20) and {"rows": [], "home_book_slow": False})
     actions.do_start_unlisted_stock()
     try:
         with pytest.raises(ConflictError, match="already running"):
@@ -82,7 +82,7 @@ def test_second_start_while_running_is_a_conflict(monkeypatch, tenant):
 
 def test_discover_status_never_shows_the_unlisted_job(monkeypatch, tenant):
     _allow_start(monkeypatch)
-    monkeypatch.setattr(actions, "do_unlisted_stock", lambda cfg=None: {"rows": []})
+    monkeypatch.setattr(actions, "do_unlisted_stock", lambda cfg=None: {"rows": [], "home_book_slow": False})
     actions.do_start_unlisted_stock()
     _wait_finished()
     assert actions.do_discover_build_candidates_status()["status"] == "idle"

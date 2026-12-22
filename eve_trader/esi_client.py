@@ -209,6 +209,11 @@ class ESIRateLimited(ESIError):
                          f"try again in {int(retry_after)} s.")
 
 
+class ESIBookSlow(ESIError):
+    """The structure book was not there within the caller's `max_wait`. The
+    download goes on in the background and fills the cache."""
+
+
 class ESIDeliveryUnknown(ESIError):
     """A non-idempotent write (sending a mail) whose outcome is unknown: the
     request may or may not have been processed (a timeout, a connection reset,
@@ -367,6 +372,18 @@ class OrderStats:
     buy_volume: float
 
 
+class _BookRefresh:
+    """One running background read of a structure book. Callers with a
+    `max_wait` wait on `done`; `error` is set instead of a cached book when
+    the read failed."""
+
+    def __init__(self) -> None:
+        self.started = time.monotonic()
+        self.done = threading.Event()
+        self.orders: Optional[list[dict]] = None
+        self.error: Optional[Exception] = None
+
+
 class ESIClient:
     # Class-level (not per-instance): ESI's error limit is enforced per
     # calling IP by CCP, not per ESIClient object, and this app creates a
@@ -467,7 +484,7 @@ class ESIClient:
     # thread reads the new one, so a page load does not wait for the download.
     # Callers that compare own orders with the book pass allow_stale=False.
     _STRUCTURE_BOOK_STALE_SECONDS = 300
-    _structure_book_refreshing: set[tuple[int, str]] = set()
+    _structure_book_refreshing: dict[tuple[int, str], _BookRefresh] = {}
     # A character without docking access gets a 403 on every try. Remembered
     # per principal, so the price readers that walk all candidates do not
     # spend a call (and ESI error budget) on it for every list.
@@ -1225,7 +1242,8 @@ class ESIClient:
         return _summarize_orders(orders)
 
     def structure_orders_raw(self, structure_id: int, auth_role: str,
-                             allow_stale: bool = True) -> list[dict]:
+                             allow_stale: bool = True,
+                             max_wait: Optional[float] = None) -> list[dict]:
         """The structure's full, unsummarized order book (every order, every
         type_id) - shared raw fetch behind structure_order_stats_bulk and
         own_orders.check_undercut_pooled, both of which need the whole book anyway
@@ -1241,6 +1259,11 @@ class ESIClient:
         get the expired book at once and a background thread reads the new
         one. `allow_stale=False` waits for it. A 403 is remembered per
         principal for _STRUCTURE_BOOK_FORBIDDEN_TTL seconds.
+
+        With `max_wait` a missing book is read in a background thread and
+        ESIBookSlow is raised when it takes longer than that many seconds,
+        counted from the start of the read: a second caller during the same
+        slow read does not wait the full time again.
         """
         key = (structure_id, auth_role)
         if allow_stale:
@@ -1248,6 +1271,8 @@ class ESIClient:
             book = self._stale_structure_book(key)
             if book is not None:
                 return book
+        if max_wait is not None:
+            return self._structure_book_within(key, max_wait)
         with self._lock_for_key(self._structure_book_locks, key):
             if (key in self._structure_book_cache
                     and time.time() < self._structure_book_expires_at.get(key, 0.0)):
@@ -1285,9 +1310,34 @@ class ESIClient:
             expired_for = now - self._structure_book_expires_at.get(key, 0.0)
             if book is None or not 0 <= expired_for < self._STRUCTURE_BOOK_STALE_SECONDS:
                 return None
-            start = key not in self._structure_book_refreshing
+        self._start_book_refresh(key)
+        return list(book)
+
+    def _structure_book_within(self, key: tuple[int, str], max_wait: float) -> list[dict]:
+        with self._order_book_locks_guard:
+            if (key in self._structure_book_cache
+                    and time.time() < self._structure_book_expires_at.get(key, 0.0)):
+                return list(self._structure_book_cache[key])
+            forbidden = self._structure_book_forbidden.get(key)
+        if forbidden is not None and time.time() - forbidden[0] < self._STRUCTURE_BOOK_FORBIDDEN_TTL:
+            raise ESIStatusError(403, forbidden[1])
+        refresh = self._start_book_refresh(key)
+        if refresh is None:  # no thread to be had: read it here
+            return self.structure_orders_raw(key[0], key[1], allow_stale=False)
+        if not refresh.done.wait(max(0.0, max_wait - (time.monotonic() - refresh.started))):
+            raise ESIBookSlow(f"The order book of structure {key[0]} took longer than {max_wait:g} s.")
+        if refresh.error is not None:
+            raise refresh.error
+        return list(refresh.orders or [])
+
+    def _start_book_refresh(self, key: tuple[int, str]) -> Optional[_BookRefresh]:
+        """The running background read of `key`, started if there is none.
+        None when no thread could be started."""
+        with self._order_book_locks_guard:
+            refresh = self._structure_book_refreshing.get(key)
+            start = refresh is None
             if start:
-                self._structure_book_refreshing.add(key)
+                refresh = self._structure_book_refreshing[key] = _BookRefresh()
         if start:
             # A client of its own: requests.Session and TokenManager belong to
             # the request that is about to finish. with_current_tenant: a
@@ -1295,31 +1345,38 @@ class ESIClient:
             try:
                 worker = type(self)(self.cfg, TokenManager(self.tokens.cfg))
                 threading.Thread(
-                    target=storage.with_current_tenant(lambda: worker._refresh_structure_book(key)),
+                    target=storage.with_current_tenant(lambda: worker._refresh_structure_book(key, refresh)),
                     daemon=True, name=f"structure-book-{key[0]}",
                 ).start()
-            except Exception:  # noqa: BLE001 - the caller has its book; the next one tries again
+            except Exception as e:  # noqa: BLE001 - the next caller tries again
                 log.warning("Could not start a structure book refresh", exc_info=True)
                 with self._order_book_locks_guard:
-                    self._structure_book_refreshing.discard(key)
-        return list(book)
+                    self._structure_book_refreshing.pop(key, None)
+                refresh.error = e
+                refresh.done.set()
+                return None
+        return refresh
 
-    def _refresh_structure_book(self, key: tuple[int, str]) -> None:
+    def _refresh_structure_book(self, key: tuple[int, str], refresh: _BookRefresh) -> None:
         try:
-            self.structure_orders_raw(key[0], key[1], allow_stale=False)
-        except Exception as e:  # noqa: BLE001 - the stale book was already served
+            refresh.orders = self.structure_orders_raw(key[0], key[1], allow_stale=False)
+        except Exception as e:  # noqa: BLE001 - handed to whoever waits for this read
+            refresh.error = e
             log.warning("Background refresh of structure book %s failed: %s", key[0], e)
         finally:
             with self._order_book_locks_guard:
-                self._structure_book_refreshing.discard(key)
+                self._structure_book_refreshing.pop(key, None)
+            refresh.done.set()
 
     def structure_order_stats_bulk(self, structure_id: int, type_ids: list[int],
-                                    auth_role: str) -> dict[int, OrderStats]:
+                                    auth_role: str,
+                                    max_wait: Optional[float] = None) -> dict[int, OrderStats]:
         """Downloads the structure's full order book exactly once (ESI's
         /markets/structures/{id}/ endpoint has no type_id filter, unlike
         regional orders), then groups locally per type_id - replaces what used
-        to be one full-book re-download *per shortlist item*."""
-        orders = self.structure_orders_raw(structure_id, auth_role)
+        to be one full-book re-download *per shortlist item*. `max_wait`: see
+        structure_orders_raw."""
+        orders = self.structure_orders_raw(structure_id, auth_role, max_wait=max_wait)
         by_type: dict[int, list[dict]] = {}
         for o in orders:
             by_type.setdefault(o.get("type_id"), []).append(o)

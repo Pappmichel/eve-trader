@@ -140,3 +140,14 @@ def test_best_hub_mode_values_output_at_the_jita_reference(monkeypatch):
     rows = jobs.list_current_jobs(cfg)
 
     assert rows[0].output_value == 200.0
+
+
+def test_output_value_does_not_read_the_order_book(monkeypatch):
+    from eve_trader.production import pricing
+    monkeypatch.setattr(storage, "list_industry_jobs", lambda **kwargs: [_job(1, 1, 101, 10, "X", runs=1)])
+    monkeypatch.setattr(storage, "get_product_quantity", lambda bp, act, prod: 2.0)
+    monkeypatch.setattr(pricing, "home_prices", lambda cfg, ids: pytest.fail("book read"))
+    monkeypatch.setattr(pricing, "jita_prices", lambda ids, *a, **k: {})
+    monkeypatch.setattr(GoonmetricsClient, "current_prices", lambda self, market: [
+        CurrentPrice(type_id=10, updated="", buy=0.0, sell=7.0)])
+    assert jobs.list_current_jobs(ProductionConfig(home_location_id=1, home_market="home"))[0].output_value == 14.0

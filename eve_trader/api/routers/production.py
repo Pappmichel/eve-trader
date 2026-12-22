@@ -21,7 +21,7 @@ from typing import Annotated, Literal, Optional
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from .. import schemas
+from .. import deferred, schemas
 from ..partial import partial_model
 from ... import storage
 from ...actions import ConflictError
@@ -202,6 +202,8 @@ def peek_cached_unit_build_cost(type_id: int):
             return False
         if plan.get("cost_indices_available") is False:
             return False
+        if plan.get("home_book_slow"):
+            return False  # substitute C-J prices are for display only
         return True
 
     plan = _last_plan.get(key) or {}
@@ -1035,9 +1037,8 @@ def get_material_tree(req: MaterialTreeRequest):
     return _wrap(actions.do_build_material_tree, type_name=req.type_name, quantity=req.quantity)
 
 
-@router.post("/plan/refresh")
-def refresh_production():
-    result = _wrap(actions.do_refresh_production)
+def _refresh_production() -> dict:
+    result = actions.do_refresh_production()
     plan = result["plan"]
     _last_plan[_tenant_key()] = {
         "inventory": plan["inventory"],
@@ -1048,6 +1049,7 @@ def refresh_production():
         "cost_indices_available": plan.get("cost_indices_available", True),
         "prices_available": plan.get("prices_available", True),
         "price_data_stale_hours": plan.get("price_data_stale_hours"),
+        "home_book_slow": plan.get("home_book_slow", False),
         "adjusted_prices_missing": plan.get("adjusted_prices_missing", []),
         "order_progress": plan.get("order_progress", []),
         "reaction_capacity": plan.get("reaction_capacity"),
@@ -1062,11 +1064,32 @@ def refresh_production():
     }
 
 
-@router.post("/asset-plan/refresh")
-def refresh_asset_plan():
-    result = _wrap(actions.do_refresh_asset_plan)
+def _refresh_asset_plan() -> dict:
+    result = actions.do_refresh_asset_plan()
     _last_asset_plan[_tenant_key()] = {**result["plan"], "stale": False}
     return {"jobs": result["jobs"]}
+
+
+# A run over deferred.WAIT_SECONDS answers 202 {"pending": run_id}; the
+# client then asks the status route (api/deferred.py).
+@router.post("/plan/refresh")
+def refresh_production():
+    return _wrap(deferred.run, name="plan", work=_refresh_production)
+
+
+@router.get("/plan/refresh/status")
+def refresh_production_status(run_id: str):
+    return _wrap(deferred.wait, name="plan", run_id=run_id)
+
+
+@router.post("/asset-plan/refresh")
+def refresh_asset_plan():
+    return _wrap(deferred.run, name="asset-plan", work=_refresh_asset_plan)
+
+
+@router.get("/asset-plan/refresh/status")
+def refresh_asset_plan_status(run_id: str):
+    return _wrap(deferred.wait, name="asset-plan", run_id=run_id)
 
 
 # --------------------------------------------------------- special orders

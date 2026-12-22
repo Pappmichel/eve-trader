@@ -114,7 +114,7 @@ def test_live_fetches_assets_and_orders_and_flags_unlisted_stock(monkeypatch, te
     # stats/margin for each unlisted row - not this test's concern, so
     # stub both out rather than let them hit the real ESI/Goonmetrics network.
     monkeypatch.setattr(ESIClient, "structure_order_stats_bulk",
-                         lambda self, structure_id, type_ids, auth_role: {})
+                         lambda self, structure_id, type_ids, auth_role, max_wait=None: {})
     _stub_unlisted_margin(monkeypatch)
 
     from eve_trader.doctrine import engine as doctrine_engine
@@ -155,7 +155,7 @@ def test_margin_lookup_goonmetrics_failure_degrades_to_none_not_500(monkeypatch,
     monkeypatch.setattr(ESIClient, "corporation_assets", lambda self, corporation_id, auth_role: [])
     monkeypatch.setattr(ESIClient, "corporation_orders", lambda self, corporation_id, auth_role: [])
     monkeypatch.setattr(ESIClient, "structure_order_stats_bulk",
-                         lambda self, structure_id, type_ids, auth_role: {})
+                         lambda self, structure_id, type_ids, auth_role, max_wait=None: {})
     _stub_unlisted_margin(monkeypatch, raise_exc=requests.exceptions.ConnectionError("Goonmetrics unreachable"))
 
     result = actions.do_unlisted_stock(cfg)  # must not raise
@@ -242,7 +242,7 @@ def test_corp_order_role_failure_does_not_block_corp_asset_role_success(monkeypa
     # GitHub issue #45: same stub as the other live-fetch test above - not
     # this test's concern.
     monkeypatch.setattr(ESIClient, "structure_order_stats_bulk",
-                         lambda self, structure_id, type_ids, auth_role: {})
+                         lambda self, structure_id, type_ids, auth_role, max_wait=None: {})
     _stub_unlisted_margin(monkeypatch)
 
     result = actions.do_unlisted_stock(cfg)
@@ -271,7 +271,7 @@ def _stub_unlisted_esi(monkeypatch, characters, assets_by_char, orders_by_char=N
     monkeypatch.setattr(ESIClient, "corporation_assets", lambda self, corporation_id, auth_role: [])
     monkeypatch.setattr(ESIClient, "corporation_orders", lambda self, corporation_id, auth_role: [])
     monkeypatch.setattr(ESIClient, "structure_order_stats_bulk",
-                         lambda self, structure_id, type_ids, auth_role: {})
+                         lambda self, structure_id, type_ids, auth_role, max_wait=None: {})
 
 
 def test_character_esi_fetches_run_in_parallel(monkeypatch):
@@ -383,3 +383,31 @@ def test_market_orders_share_alone_does_not_read_assets(monkeypatch, tenant):
     assert asset_reads == [2] and order_reads == [1] and corp_asset_reads == []
     [row] = result["rows"]
     assert row.stock_quantity == 100   # only the Assets-sharing character's hangar
+
+
+@pg_helpers.postgres_required()
+def test_slow_book_leaves_the_volume_empty_but_not_the_list(monkeypatch, tenant):
+    from eve_trader.esi_client import ESIBookSlow
+    cfg = ProductionConfig(home_location_id=HOME_LOCATION_ID)
+    monkeypatch.setattr(storage, "load_stock_targets", lambda: [(1, "No Order At All", 0, 50, None)])
+    monkeypatch.setattr(actions.esi_sync, "list_shared_producer_characters",
+                        lambda: [("producer:1", 1, "TestChar")])
+    monkeypatch.setattr(TokenManager, "__init__", lambda self, *a, **kw: None)
+    monkeypatch.setattr(ESIClient, "character_assets", lambda self, character_id, auth_role: [
+        _asset(1, 1, 100, HOME_LOCATION_ID)])
+    monkeypatch.setattr(ESIClient, "character_orders", lambda self, character_id, auth_role: [])
+    monkeypatch.setattr(ESIClient, "character_public_info", lambda self, character_id: {"corporation_id": 500})
+    monkeypatch.setattr(ESIClient, "corporation_assets", lambda self, corporation_id, auth_role: [])
+    monkeypatch.setattr(ESIClient, "corporation_orders", lambda self, corporation_id, auth_role: [])
+
+    def slow(self, structure_id, type_ids, auth_role, max_wait=None):
+        assert max_wait == 8.0
+        raise ESIBookSlow("slow")
+
+    monkeypatch.setattr(ESIClient, "structure_order_stats_bulk", slow)
+    _stub_unlisted_margin(monkeypatch)
+
+    result = actions.do_unlisted_stock_job(cfg)
+
+    assert [(r["type_id"], r["sell_volume"]) for r in result["rows"]] == [(1, None)]
+    assert result["home_book_slow"] is True

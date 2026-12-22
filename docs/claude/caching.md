@@ -69,6 +69,16 @@ slightly different shapes as new needs came up, not one uniform pattern:
   10 minutes old. A caller that compares the tenant's own orders with the book
   (undercut checks) passes `allow_stale=False`. A 403 is remembered per
   character for 5 minutes. Expired region books are dropped once a minute.
+  With `max_wait` a caller gives up on a missing book after that many seconds
+  (`ESIBookSlow`); the read goes on in the background and the next caller gets
+  the book. ESI has no type filter for a structure, so even one price needs all
+  54 pages. `production/pricing.limited_book_wait()` (8 s, user decision
+  2026-12-22) uses it for Build/asset plan refresh, Doctrine overview, shopping
+  list and Unlisted Stock: they take Goonmetrics' quotes for that run and set
+  `home_book_slow`, which the pages show. It is opt-in on purpose. Values that are
+  stored for good (ledger, dynamic targets, wealth) and undercut checks wait
+  for the real book, and a plan with substitute prices is not used for frozen
+  ledger costs (`peek_cached_unit_build_cost`).
   Reads slower than 5 s and retried ESI errors are logged as
   `ESI slow read` / `ESI HTTP <status>`, at most once a minute per route,
   without ids.

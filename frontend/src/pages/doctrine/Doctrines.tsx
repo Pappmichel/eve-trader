@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Stack, Title, Text, Badge, Button, Group, Modal, TextInput, Textarea } from '@mantine/core'
+import { Alert, Stack, Title, Text, Badge, Button, Group, Modal, TextInput, Textarea } from '@mantine/core'
 import { Link } from 'react-router-dom'
 import type { ColumnDef } from '@tanstack/react-table'
 
@@ -77,6 +77,13 @@ export default function Doctrines() {
       <HintCard>
         Status colors: green = target met, yellow = partially covered, red = no viable contracts/stock, gray = no data yet.
       </HintCard>
+
+      {data?.some((d) => d.home_book_slow) && (
+        <Alert color="warn" variant="light" title="C-J prices from Goonmetrics">
+          ESI took too long to send the C-J order book, so costs use Goonmetrics&apos; best bid/ask for C-J this
+          time. Reload in a minute for the usual prices.
+        </Alert>
+      )}
 
       {!isLoading && !isError && (data?.length ?? 0) === 0 && <Text c="dimmed">No doctrines yet - create one to get started.</Text>}
 

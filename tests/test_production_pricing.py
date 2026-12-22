@@ -394,3 +394,40 @@ def test_another_hubs_quotes_are_never_remembered_as_jita(monkeypatch):
                         {t: OrderStats(10.0, 1, 9.0, 1) for t in type_ids})
     jita_prices([34], 10000043)
     assert jita_price_cache.get_cached_prices([34]) == {}
+
+
+def _slow_book(monkeypatch, goonmetrics):
+    """A C-J book that is only delivered to a caller without a limit."""
+    from eve_trader.esi_client import ESIBookSlow
+    monkeypatch.setattr(esi_sync, "list_capability_characters", lambda key: [("producer:1", 1, "A")])
+    waits = []
+
+    def stats(self, structure_id, type_ids, auth_role, max_wait=None):
+        waits.append(max_wait)
+        if max_wait is not None:
+            raise ESIBookSlow("slow")
+        return {1: OrderStats(sell_percentile=100.0, sell_volume=5.0, buy_percentile=90.0, buy_volume=5.0)}
+
+    monkeypatch.setattr(ESIClient, "structure_order_stats_bulk", stats)
+    monkeypatch.setattr(GoonmetricsClient, "current_prices", lambda self, market: goonmetrics)
+    return waits
+
+
+def test_slow_book_is_replaced_only_where_the_caller_asked_for_a_limit(monkeypatch):
+    from eve_trader.production.pricing import BOOK_WAIT_SECONDS, limited_book_wait
+    waits = _slow_book(monkeypatch, [_price(77.0)])
+    cfg = ProductionConfig(home_location_id=1, home_market="home")
+    with limited_book_wait():
+        shown = home_prices(cfg, [1])
+    stored = home_prices(cfg, [1])
+    assert (shown[1].sell, shown.book_slow) == (77.0, True)
+    assert (stored[1].sell, getattr(stored, "book_slow", False)) == (100.0, False)
+    assert waits == [BOOK_WAIT_SECONDS, None]
+
+
+def test_slow_book_is_waited_for_when_goonmetrics_has_nothing(monkeypatch):
+    from eve_trader.production.pricing import limited_book_wait
+    waits = _slow_book(monkeypatch, [])
+    with limited_book_wait():
+        prices = home_prices(ProductionConfig(home_location_id=1, home_market="home"), [1])
+    assert prices[1].sell == 100.0 and waits == [8.0, None]

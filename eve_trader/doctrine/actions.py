@@ -530,13 +530,16 @@ def match_pending_contracts(cfg: DoctrineConfig = DOCTRINE_CONFIG) -> int:
 
 
 def do_get_doctrine_status(doctrine_id: Optional[str] = None) -> dict:
+    from ..production import pricing as production_pricing
     match_pending_contracts()
     if doctrine_id is not None:
         row = storage.get_doctrine(doctrine_id)
         if row is None:
             raise ActionError(f"Doctrine {doctrine_id} not found.")
-        return {"doctrines": [asdict(engine.doctrine_status(row))]}
-    return {"doctrines": [asdict(s) for s in engine.doctrine_statuses(storage.list_doctrines())]}
+        with production_pricing.limited_book_wait():
+            return {"doctrines": [asdict(engine.doctrine_status(row))]}
+    with production_pricing.limited_book_wait():
+        return {"doctrines": [asdict(s) for s in engine.doctrine_statuses(storage.list_doctrines())]}
 
 
 def _location_options(location_ids: Iterable[int]) -> list[dict]:

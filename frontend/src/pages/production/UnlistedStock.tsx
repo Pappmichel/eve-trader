@@ -74,6 +74,13 @@ export default function UnlistedStock() {
         <Alert color="red" title="Check failed">{job.status.error || 'The background job failed.'}</Alert>
       )}
 
+      {!running && data && job.status?.result?.home_book_slow === true && (
+        <Alert color="warn" variant="light" title="ESI's C-J order book took too long">
+          The list itself is complete. Listed Qty may be missing and margins use Goonmetrics prices for C-J.
+          Check again in a minute for the usual values.
+        </Alert>
+      )}
+
       {!running && data && data.length === 0 && (
         <HintCard>All listing-target stock in the C-J hangar is listed.</HintCard>
       )}

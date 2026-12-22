@@ -3358,6 +3358,7 @@ class _PlanContext:
         priced_type_ids = list(_structural_material_closure(
             [t[0] for t in self.stock_targets] + list(extra_type_ids)))
         self.home = pricing.home_prices(cfg, priced_type_ids)
+        self.home_book_slow = getattr(self.home, "book_slow", False)
         # `hub_region_id` lets a caller with its own hub setting (Doctrine) price
         # its quotes against that hub instead of Production's (#222).
         self.jita = pricing.jita_prices(priced_type_ids, hub_region_id if hub_region_id is not None else cfg.hub_region_id)
@@ -3513,6 +3514,7 @@ def _reliability_fields(ctx) -> dict:
         "cost_indices_available": getattr(ctx, "cost_indices_available", True),
         "prices_available": getattr(ctx, "prices_available", True),
         "price_data_stale_hours": getattr(ctx, "price_data_stale_hours", None),
+        "home_book_slow": getattr(ctx, "home_book_slow", False),
         "adjusted_prices_missing": list(getattr(ctx, "adjusted_prices_missing", None) or []),
     }
 

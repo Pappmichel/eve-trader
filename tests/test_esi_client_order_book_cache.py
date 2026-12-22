@@ -367,3 +367,49 @@ def test_expired_region_books_are_dropped(monkeypatch):
     client.region_orders_raw(10000002, 35)
     assert set(ESIClient._region_order_stats_cache) == {(10000002, 35)}
     assert set(ESIClient._region_order_stats_expires_at) == {(10000002, 35)}
+
+
+def test_max_wait_gives_up_on_a_slow_book_and_keeps_loading_it(monkeypatch):
+    import threading
+    import time as real_time
+    from eve_trader.esi_client import ESIBookSlow
+    go = threading.Event()
+    calls = []
+
+    def pages(self, path, params=None, auth_role=None, max_workers=5):
+        calls.append(path)
+        go.wait(10)
+        return [{"type_id": 34, "order_id": 1}]
+
+    monkeypatch.setattr(ESIClient, "_get_all_pages", pages)
+    try:
+        started = real_time.monotonic()
+        with pytest.raises(ESIBookSlow):
+            ESIClient().structure_orders_raw(1, "seller:1", max_wait=0.3)
+        # The second caller shares the same read and its elapsed time.
+        with pytest.raises(ESIBookSlow):
+            ESIClient().structure_orders_raw(1, "seller:1", max_wait=0.3)
+        assert real_time.monotonic() - started < 0.55
+    finally:
+        go.set()
+    _wait_for_refresh()
+    assert ESIClient().structure_orders_raw(1, "seller:1", max_wait=0.3)[0]["order_id"] == 1
+    assert len(calls) == 1
+
+
+def test_max_wait_passes_on_the_book_and_a_refusal(monkeypatch):
+    from eve_trader.esi_client import ESIStatusError
+    calls = []
+
+    def pages(self, path, params=None, auth_role=None, max_workers=5):
+        calls.append(auth_role)
+        if auth_role == "seller:2":
+            raise ESIStatusError(403, "Market access denied")
+        return [{"type_id": 34, "order_id": 7}]
+
+    monkeypatch.setattr(ESIClient, "_get_all_pages", pages)
+    assert ESIClient().structure_orders_raw(1, "seller:1", max_wait=5)[0]["order_id"] == 7
+    for _ in range(2):
+        with pytest.raises(ESIStatusError):
+            ESIClient().structure_orders_raw(1, "seller:2", max_wait=5)
+    assert calls == ["seller:1", "seller:2"]

@@ -14,7 +14,7 @@ from typing import Iterable, Optional
 
 from .. import hubs, storage
 from ..config import TRADING_CONFIG
-from ..esi_client import ESIClient, ESIError, OrderStats
+from ..esi_client import ESIBookSlow, ESIClient, ESIError, OrderStats
 from ..esi_data.access import read_esi
 from . import buyer_sources, equivalents, parser, ready_to_list, reserve, validation
 from .config import DOCTRINE_CONFIG, DoctrineConfig
@@ -752,8 +752,9 @@ def _shopping_list(doctrine_id: Optional[str],
     # Build-cost material quotes need one real region; ALL_HUBS must never
     # reach an ESI region call as 0 (the per-item best hub comes from
     # hubs.hub_pricing below instead).
-    ctx = _PlanContext(PRODUCTION_CONFIG, extra_type_ids=type_ids,
-                       hub_region_id=(next(iter(hubs.TRADE_HUBS)) if all_hubs else cfg.hub_region_id))
+    with production_pricing.limited_book_wait():
+        ctx = _PlanContext(PRODUCTION_CONFIG, extra_type_ids=type_ids,
+                           hub_region_id=(next(iter(hubs.TRADE_HUBS)) if all_hubs else cfg.hub_region_id))
     cost_memo: dict[int, Optional[float]] = {}
     t2_memo: dict[int, tuple[float, float, Optional[str]]] = {}
 
@@ -777,6 +778,7 @@ def _shopping_list(doctrine_id: Optional[str],
         hub_prices = hubs.HubPricing()
     jita_stats = hub_prices.stats
     home_stats: dict[int, OrderStats] = {}
+    book_slow = getattr(ctx, "home_book_slow", False)
     # Group 3 ("structure_market_book"), not a "seller:" prefix scan
     # (docs/ESI_ACCESS_PLAN.md Known gap 4 - this call site was missed when
     # the rest of Doctrine moved to sharing/capability lookups, confirmed
@@ -798,7 +800,11 @@ def _shopping_list(doctrine_id: Optional[str],
         for structure_id in structure_ids:
             for role, _character_id, _name in capable:
                 try:
-                    stats = esi.structure_order_stats_bulk(structure_id, type_ids, auth_role=role)
+                    stats = esi.structure_order_stats_bulk(
+                        structure_id, type_ids, auth_role=role, max_wait=production_pricing.BOOK_WAIT_SECONDS)
+                except ESIBookSlow:
+                    book_slow = True  # C-J listings stay unverified, Goonmetrics is trusted
+                    break
                 except ESIError:
                     continue  # no docking access for this one - try the next
                 for type_id, st in stats.items():
@@ -869,7 +875,11 @@ def _shopping_list(doctrine_id: Optional[str],
             buy_type_name=_type_name(best["type_id"]) if swapped else None,
             reserve_on_hand=row.reserve_on_hand,
         ))
-    return result, (buyer.warnings if buyer is not None else [])
+    warnings = list(buyer.warnings) if buyer is not None else []
+    if book_slow:
+        warnings.append("ESI's C-J order book took too long, so C-J prices are Goonmetrics quotes "
+                        "this time. Reload in a minute for the order-book prices.")
+    return result, warnings
 
 
 def _type_name(type_id: int) -> str:
@@ -1019,6 +1029,7 @@ class _StatusInputs:
         self._stock: Optional[tuple[dict[int, float], dict[int, float]]] = None
         self._home: dict[int, CurrentPrice] = {}
         self._priced: set[int] = set()
+        self.home_book_slow = False
 
     def stock_of(self, type_ids: set[int]) -> tuple[dict[int, float], dict[int, float]]:
         """(stockpile stock, strategic-reserve stock) for `type_ids`, which
@@ -1039,7 +1050,9 @@ class _StatusInputs:
         same pass need no further call."""
         if not type_ids <= self._priced:
             wanted = (type_ids | self._fitting_types) - self._priced
-            self._home.update(production_pricing.home_prices(PRODUCTION_CONFIG, list(wanted)))
+            quotes = production_pricing.home_prices(PRODUCTION_CONFIG, list(wanted))
+            self.home_book_slow = self.home_book_slow or getattr(quotes, "book_slow", False)
+            self._home.update(quotes)
             self._priced |= wanted
         return self._home
 
@@ -1104,4 +1117,5 @@ def doctrine_status(doctrine_row: tuple, cfg: DoctrineConfig = DOCTRINE_CONFIG,
     overall = validation.worst_ampel([contract_rollup, stockpile_rollup])
 
     return DoctrineStatus(doctrine_id=doctrine.doctrine_id, doctrine_name=doctrine.name, overall=overall,
-                           contract_rollup=contract_rollup, stockpile_rollup=stockpile_rollup, fittings=statuses)
+                           contract_rollup=contract_rollup, stockpile_rollup=stockpile_rollup, fittings=statuses,
+                           home_book_slow=shared.home_book_slow)
