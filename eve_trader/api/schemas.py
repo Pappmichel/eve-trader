@@ -7,7 +7,7 @@ so actions.py/storage.py/engine.py need zero changes for this migration.
 from __future__ import annotations
 
 import json
-from datetime import date
+from datetime import date, datetime
 from typing import Annotated, Any, Optional, Union
 
 import pandas as pd
@@ -1102,6 +1102,14 @@ class UnpricedWealthItem(_Base):
     component: str
 
 
+class CapitalEstimate(_Base):
+    # opening, unknown_origin, price_missing, assumed_me, assumed_decryptor,
+    # no_layer (nothing in the ledger covers it) or unpriced.
+    reason: str
+    quantity: float
+    market_value: float
+
+
 class CapitalBucket(_Base):
     key: str
     label: str
@@ -1109,8 +1117,10 @@ class CapitalBucket(_Base):
     cost_basis: Optional[float] = None
     market_value: Optional[float] = None
     unrealized: Optional[float] = None
+    # Share of market_value whose cost is tracked.
     coverage: Optional[float] = None
     estimated: bool = False
+    reasons: list[CapitalEstimate] = []
     comparison_value: Optional[float] = None
 
 
@@ -1133,6 +1143,8 @@ class PortfolioCapital(_Base):
     hint: Optional[str] = None
     buckets: list[CapitalBucket] = []
     total: CapitalTotal = CapitalTotal()
+    # Start of the ledger; goods held before it are the opening stock.
+    cutover_t0: Optional[datetime] = None
 
 
 class WealthBreakdown(_Base):

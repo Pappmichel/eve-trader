@@ -1,9 +1,58 @@
 """Capital aggregation (PORTFOLIO_OVERVIEW_PLAN.md 3.5)."""
+import pytest
+
 from eve_trader.portfolio_capital import report
 
 
 def _bucket(result, key):
     return next(row for row in result["buckets"] if row["key"] == key)
+
+
+def test_listed_goods_draw_layers_in_the_order_of_a_sale():
+    result = report(
+        layers=[
+            {"type_id": 34, "quantity": 5, "unit_cost": 10, "origin": "opening"},
+            {"type_id": 34, "quantity": 5, "unit_cost": 20, "origin": "bought"},
+            {"type_id": 34, "quantity": 5, "unit_cost": 30, "origin": "produced"},
+        ],
+        listed=[{"type_id": 34, "quantity": 7, "order_price": 100}],
+        contracts=[{"contract_id": 1, "type_id": 34, "quantity": 4, "contract_price": 400}],
+        escrow=0.0,
+        prices={34: 100},
+    )
+    listed = _bucket(result, "listed")
+    assert listed["cost_basis"] == 5 * 30 + 2 * 10
+    assert listed["reasons"] == [{"reason": "opening", "quantity": 2, "market_value": 200}]
+    assert _bucket(result, "contracts")["cost_basis"] == 3 * 10 + 1 * 20
+    assert _bucket(result, "stock")["cost_basis"] == 4 * 20
+    assert _bucket(result, "stock")["estimated"] is False
+
+
+def test_coverage_weighs_market_value_not_units():
+    result = report(
+        layers=[
+            {"type_id": 1, "quantity": 100_000, "unit_cost": 1, "origin": "opening"},
+            {"type_id": 2, "quantity": 1, "unit_cost": 500_000, "origin": "produced"},
+        ],
+        listed=[
+            {"type_id": 1, "quantity": 100_000, "order_price": 1},
+            {"type_id": 2, "quantity": 1, "order_price": 900_000},
+        ],
+        contracts=[], escrow=0.0, prices={},
+    )
+    listed = _bucket(result, "listed")
+    assert listed["coverage"] == pytest.approx(0.9)
+    assert listed["estimated"] is True
+
+
+def test_listed_goods_without_a_layer_are_estimated():
+    result = report(
+        layers=[], listed=[{"type_id": 34, "quantity": 2, "order_price": 5}],
+        contracts=[], escrow=0.0, prices={},
+    )
+    listed = _bucket(result, "listed")
+    assert listed["coverage"] == 0.0
+    assert listed["reasons"] == [{"reason": "no_layer", "quantity": 2, "market_value": 10}]
 
 
 def test_listed_quantity_takes_the_oldest_layers_first():
@@ -117,7 +166,10 @@ def test_unpriced_stock_is_left_out_of_both_sides():
     assert stock["cost_basis"] == 20.0
     assert stock["market_value"] == 30.0
     assert stock["unrealized"] == 10.0
-    assert stock["coverage"] < 1
+    # Nothing to weigh without a price; the row still says so.
+    assert stock["coverage"] == 1.0
+    assert stock["estimated"] is True
+    assert stock["reasons"] == [{"reason": "unpriced", "quantity": 4, "market_value": 0.0}]
 
 
 BP = 931700
@@ -179,8 +231,9 @@ def test_copy_runs_without_a_value_are_left_out_of_both_sides():
     assert runs["quantity"] == 40
     assert runs["cost_basis"] == 1_000
     assert runs["market_value"] == 1_500
-    assert runs["coverage"] == 10 / 40
-    assert result["total"]["coverage"] == 10 / 40
+    assert runs["coverage"] == 1.0
+    assert runs["estimated"] is True
+    assert runs["reasons"] == [{"reason": "unpriced", "quantity": 30, "market_value": 0.0}]
 
 
 def test_no_copy_runs_no_copy_bucket():

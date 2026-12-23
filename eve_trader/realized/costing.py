@@ -191,6 +191,14 @@ ORIGIN_UNKNOWN = "unknown"
 ORIGIN_REPROCESSED = "reprocessed"
 ORIGIN_COMPRESSED = "compressed"
 
+
+def sale_rank(origin: Optional[str]) -> int:
+    """D6 draw order of a sale: produced, opening, then the rest. Sort with
+    it (stable) to keep FIFO inside each group. Portfolio's Capital uses the
+    same rank, so listed goods get the layers their sale will draw."""
+    return {ORIGIN_PRODUCED: 0, ORIGIN_OPENING: 1}.get(origin, 2)
+
+
 ESTIMATED_COVERAGE_THRESHOLD = 0.70
 
 ASSUMED_SOURCES = frozenset({"assumed_me", "assumed_decryptor"})
@@ -1451,9 +1459,7 @@ class _Costing:
 
     def _order_layers(self, layers: list, sale_order: bool) -> list:
         if sale_order:
-            return ([layer for layer in layers if layer.origin == ORIGIN_PRODUCED]
-                    + [layer for layer in layers if layer.origin == ORIGIN_OPENING]
-                    + [layer for layer in layers if layer.origin not in (ORIGIN_PRODUCED, ORIGIN_OPENING)])
+            return sorted(layers, key=lambda layer: sale_rank(layer.origin))
         return list(layers)
 
     def _new_layer(self, *, type_id: int, unit: str, quantity: float, unit_components: CostComponents,

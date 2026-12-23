@@ -98,7 +98,11 @@ realized-profit ledger (labeled as such), and an attention list. Capital
 keeps blueprint-copy run layers in their own "Blueprint copies" bucket
 (quantity in runs, market value = the per-run copy value x runs, a copy
 without one left out of both sides); sell orders and contracts draw only
-item layers. Like the realized reports, Capital compares the last run's
+item layers, in the order a sale does (`costing.sale_rank`, D6: produced,
+opening, then the rest). Coverage is the share of a bucket's market value
+with a tracked cost, not a share of units, and `reasons` names what is
+estimated (confirmed with the user 2026-12-23). Like the realized reports,
+Capital compares the last run's
 owner fingerprint (`access.owner_scope_hash`): without a run or after a
 sharing change it returns `needs_rebuild` with a hint, no buckets and no
 total. The frontend displays those numbers. `/wealth`, `/wealth/breakdown` and

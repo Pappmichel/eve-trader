@@ -1277,7 +1277,9 @@ def do_get_portfolio_capital(cfg: TradingConfig = TRADING_CONFIG) -> dict:
     run_prices = _bpc_run_values(run_type_ids)
     count, cost = ledger_db.running_job_cost()
     in_production = {"count": int(count or 0), "cost": float(cost or 0)}
-    return report(layers, listed, contracts, escrow, prices, in_production, bpc_run_prices=run_prices)
+    result = report(layers, listed, contracts, escrow, prices, in_production, bpc_run_prices=run_prices)
+    # Goods held before this moment are the opening stock (reason "opening").
+    return {**result, "cutover_t0": run[2]}
 
 
 def take_portfolio_snapshot(cfg: TradingConfig = TRADING_CONFIG) -> dict:
