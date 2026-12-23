@@ -19,7 +19,7 @@ import { useItemNameOptions } from '../hooks/useStaticOptions'
 import { isk, iskCompact, qty, pct, dateTime } from '../format'
 import { CHANNEL_COLORS, COLORS } from '../theme'
 import { toolLabel } from '../esiRegistry'
-import type { AttentionItem, ManualItemPriceRow, PortfolioCapital, PortfolioSnapshotRow, RealizedHistory, RealizedToolCard, WealthBreakdown, WealthChange, WealthShareRow } from '../api/types'
+import type { AttentionItem, CapitalEstimate, ManualItemPriceRow, PortfolioCapital, PortfolioSnapshotRow, RealizedHistory, RealizedToolCard, WealthBreakdown, WealthChange, WealthShareRow } from '../api/types'
 import { CoverageBadge } from './production/realized/flags'
 import CcpNotice from '../components/CcpNotice'
 
@@ -498,6 +498,20 @@ function TotalWealthSection({ breakdown }: { breakdown: WealthBreakdown | undefi
   )
 }
 
+function estimateText(row: CapitalEstimate, cutoverT0: string | null | undefined) {
+  const units = Math.round(row.quantity).toLocaleString()
+  if (row.reason === 'unpriced') return `${units} units without a price, left out`
+  const labels: Record<string, string> = {
+    opening: cutoverT0 ? `held before ${cutoverT0.slice(0, 10)}` : 'held before tracking began',
+    unknown_origin: 'unknown origin',
+    price_missing: 'an input without a price',
+    assumed_me: 'assumed blueprint ME',
+    assumed_decryptor: 'assumed decryptor',
+    no_layer: 'not in the ledger',
+  }
+  return `${iskCompact(row.market_value)} ${labels[row.reason] ?? row.reason}`
+}
+
 function CapitalSection({ capital }: { capital: PortfolioCapital | undefined }) {
   if (!capital) return null
   if (capital.needs_rebuild) {
@@ -511,7 +525,7 @@ function CapitalSection({ capital }: { capital: PortfolioCapital | undefined }) 
   return (
     <Stack gap="sm">
       <Title order={4}>Capital</Title>
-      <Text size="xs" c="dimmed">From the {capital.source}. Cost is the oldest layer of that type.</Text>
+      <Text size="xs" c="dimmed">From the {capital.source}. Cost follows the order of a sale: built, held before tracking, then bought. The percentage is the share of the market value with a tracked cost.</Text>
       {capital.buckets.map((row) => (
         <Card key={row.key} withBorder padding="sm" radius="md" className="et-panel">
           <Group justify="space-between" align="flex-start">
@@ -524,6 +538,11 @@ function CapitalSection({ capital }: { capital: PortfolioCapital | undefined }) 
               {row.estimated && <Badge size="xs" color="warn" variant="light">estimated</Badge>}
             </Group>
           </Group>
+          {(row.reasons ?? []).length > 0 && (
+            <Text size="xs" c="dimmed" mt={4}>
+              Estimated cost: {(row.reasons ?? []).map((r) => estimateText(r, capital.cutover_t0)).join(' · ')}
+            </Text>
+          )}
           {row.comparison_value != null && (
             <Text size="xs" c="dimmed" mt={4}>Wealth price {isk(row.comparison_value)}</Text>
           )}

@@ -1,7 +1,11 @@
 """Capital deployed, aggregated from the realized-profit ledger.
 
-Listed quantities are taken from the oldest item layer of that type
-first, then outstanding contract quantities. What remains is stock.
+Listed quantities draw the item layers of that type in the order a sale
+does (D6: produced, opening, then the rest, oldest first in each group),
+then outstanding contract quantities. What remains is stock.
+Coverage is the share of a bucket's market value whose cost is tracked, not
+a share of units: a pile of cheap ammunition must not outweigh the ships.
+Goods without a price have no value to weigh and are named in `reasons`.
 Blueprint-copy run layers are their own bucket, counted in runs and valued
 at the per-run copy/invention value; sell orders and contracts never draw
 from them.
@@ -13,17 +17,25 @@ from __future__ import annotations
 
 from typing import Optional
 
+from .realized.costing import ORIGIN_OPENING, sale_rank
+
 _EPS = 1e-9
 
+REASON_OPENING = "opening"
+REASON_NO_LAYER = "no_layer"
+REASON_UNPRICED = "unpriced"
 
-def _layer_estimated(layer: dict) -> bool:
-    return bool(
-        layer.get("origin") == "opening"
-        or layer.get("estimated_origin")
-        or layer.get("price_missing")
-        or layer.get("assumed_me")
-        or layer.get("assumed_decryptor")
-    )
+
+def _estimated_reason(layer: dict) -> Optional[str]:
+    """Why the cost of a layer is an estimate; None when it is tracked."""
+    if layer.get("origin") == ORIGIN_OPENING:
+        return REASON_OPENING
+    if layer.get("estimated_origin"):
+        return "unknown_origin"
+    for flag in ("price_missing", "assumed_me", "assumed_decryptor"):
+        if layer.get(flag):
+            return flag
+    return None
 
 
 UNIT_ITEM = "item"
@@ -37,27 +49,37 @@ def _queues(layers: list[dict]) -> dict[tuple[int, str], list[dict]]:
         queues.setdefault(key, []).append({
             "quantity": float(layer["quantity"]),
             "unit_cost": float(layer["unit_cost"]),
-            "estimated": _layer_estimated(layer),
+            "origin": layer.get("origin"),
+            "reason": _estimated_reason(layer),
         })
+    for queue in queues.values():
+        queue.sort(key=lambda layer: sale_rank(layer["origin"]))
     return queues
 
 
-def _take(queue: list[dict], need: float) -> dict:
+def _add_reason(reasons: dict, reason: Optional[str], quantity: float, unit_price: Optional[float]) -> None:
+    if reason is None or quantity <= _EPS:
+        return
+    row = reasons.setdefault(reason, {"reason": reason, "quantity": 0.0, "market_value": 0.0})
+    row["quantity"] += quantity
+    row["market_value"] += quantity * float(unit_price or 0.0)
+
+
+def _take(queue: list[dict], need: float, unit_price: Optional[float], reasons: dict) -> float:
+    """Draw `need` units and return their cost. The estimated part is added
+    to `reasons`, valued at `unit_price`."""
     cost = 0.0
-    covered = 0.0
-    estimated_qty = 0.0
     while need > _EPS and queue:
         layer = queue[0]
         take = min(need, layer["quantity"])
         cost += take * layer["unit_cost"]
-        covered += take
-        if layer["estimated"]:
-            estimated_qty += take
+        _add_reason(reasons, layer["reason"], take, unit_price)
         layer["quantity"] -= take
         need -= take
         if layer["quantity"] <= _EPS:
             queue.pop(0)
-    return {"cost": cost, "covered": covered, "estimated_qty": estimated_qty, "uncovered": max(need, 0.0)}
+    _add_reason(reasons, REASON_NO_LAYER, need, unit_price)
+    return cost
 
 
 def _contract_unit_prices(items: list[dict], prices: dict) -> list[dict]:
@@ -89,7 +111,8 @@ def _contract_unit_prices(items: list[dict], prices: dict) -> list[dict]:
 
 
 def _bucket(key: str, label: str, quantity: float, cost: Optional[float], market: Optional[float],
-            estimated_qty: float, uncovered: float, extra: Optional[dict] = None) -> dict:
+            reasons: Optional[dict] = None, extra: Optional[dict] = None) -> dict:
+    rows = sorted((reasons or {}).values(), key=lambda r: (-r["market_value"], r["reason"]))
     if cost is None or market is None:
         unrealized = None
         coverage = None
@@ -100,8 +123,9 @@ def _bucket(key: str, label: str, quantity: float, cost: Optional[float], market
         estimated = False
     else:
         unrealized = market - cost
-        coverage = None if quantity <= _EPS else max(quantity - estimated_qty - uncovered, 0.0) / quantity
-        estimated = estimated_qty > _EPS or uncovered > _EPS or (coverage is not None and coverage < 1)
+        estimated_value = sum(r["market_value"] for r in rows)
+        coverage = None if market <= _EPS else min(max(1.0 - estimated_value / market, 0.0), 1.0)
+        estimated = bool(rows)
     row = {
         "key": key,
         "label": label,
@@ -111,6 +135,7 @@ def _bucket(key: str, label: str, quantity: float, cost: Optional[float], market
         "unrealized": unrealized,
         "coverage": coverage,
         "estimated": estimated,
+        "reasons": rows if estimated else [],
     }
     if extra:
         row.update(extra)
@@ -186,6 +211,7 @@ def report(
     """
     queues = _queues(layers)
     listed_by_type: dict[int, float] = {}
+    listed_value: dict[int, float] = {}
     listed_market = 0.0
     listed_comparison = 0.0
     listed_comparison_known = False
@@ -193,20 +219,24 @@ def report(
         type_id = int(row["type_id"])
         quantity = float(row["quantity"])
         listed_by_type[type_id] = listed_by_type.get(type_id, 0.0) + quantity
-        listed_market += quantity * float(row["order_price"])
+        value = quantity * float(row["order_price"])
+        listed_value[type_id] = listed_value.get(type_id, 0.0) + value
+        listed_market += value
         wealth = prices.get(type_id)
         if wealth is not None:
             listed_comparison += quantity * float(wealth)
             listed_comparison_known = True
 
-    listed_take = {"cost": 0.0, "covered": 0.0, "estimated_qty": 0.0, "uncovered": 0.0}
+    # Several orders or contracts of one type share its average price.
+    listed_cost = 0.0
+    listed_reasons: dict[str, dict] = {}
     for type_id, quantity in listed_by_type.items():
-        taken = _take(queues.setdefault((type_id, UNIT_ITEM), []), quantity)
-        for key in listed_take:
-            listed_take[key] += taken[key]
+        unit = listed_value[type_id] / quantity if quantity > _EPS else None
+        listed_cost += _take(queues.setdefault((type_id, UNIT_ITEM), []), quantity, unit, listed_reasons)
 
     priced_contracts = _contract_unit_prices(contracts, prices)
     contract_qty: dict[int, float] = {}
+    contract_value: dict[int, float] = {}
     contract_market = 0.0
     contract_market_known = True
     contract_quantity = 0.0
@@ -218,18 +248,19 @@ def report(
         if row["unit_price"] is None:
             contract_market_known = False
         else:
-            contract_market += quantity * float(row["unit_price"])
+            value = quantity * float(row["unit_price"])
+            contract_value[type_id] = contract_value.get(type_id, 0.0) + value
+            contract_market += value
 
-    contract_take = {"cost": 0.0, "covered": 0.0, "estimated_qty": 0.0, "uncovered": 0.0}
+    contract_cost = 0.0
+    contract_reasons: dict[str, dict] = {}
     for type_id, quantity in contract_qty.items():
-        taken = _take(queues.setdefault((type_id, UNIT_ITEM), []), quantity)
-        for key in contract_take:
-            contract_take[key] += taken[key]
+        unit = contract_value.get(type_id, 0.0) / quantity if quantity > _EPS else None
+        contract_cost += _take(queues.setdefault((type_id, UNIT_ITEM), []), quantity, unit, contract_reasons)
 
     stock_market = 0.0
     stock_qty = 0.0
-    stock_estimated = 0.0
-    stock_unpriced = 0.0
+    stock_reasons: dict[str, dict] = {}
     stock_cost_basis = 0.0
     for (type_id, unit), queue in queues.items():
         if unit != UNIT_ITEM:
@@ -239,18 +270,18 @@ def report(
             if layer["quantity"] <= _EPS:
                 continue
             stock_qty += layer["quantity"]
-            if layer["estimated"]:
-                stock_estimated += layer["quantity"]
             if price is None:
                 # No price: leave the units out of both market and the cost
-                # unrealized subtracts. Coverage falls by the same quantity.
-                stock_unpriced += layer["quantity"]
+                # unrealized subtracts, and name them as unpriced.
+                _add_reason(stock_reasons, REASON_UNPRICED, layer["quantity"], None)
             else:
+                _add_reason(stock_reasons, layer["reason"], layer["quantity"], price)
                 stock_cost_basis += layer["quantity"] * layer["unit_cost"]
                 stock_market += layer["quantity"] * float(price)
 
     run_prices = bpc_run_prices or {}
-    runs = runs_estimated = runs_unpriced = runs_cost = runs_market = 0.0
+    runs = runs_cost = runs_market = 0.0
+    runs_reasons: dict[str, dict] = {}
     for (type_id, unit), queue in queues.items():
         if unit != UNIT_BPC_RUN:
             continue
@@ -259,39 +290,36 @@ def report(
             if layer["quantity"] <= _EPS:
                 continue
             runs += layer["quantity"]
-            if layer["estimated"]:
-                runs_estimated += layer["quantity"]
             if price is None:
-                runs_unpriced += layer["quantity"]
+                _add_reason(runs_reasons, REASON_UNPRICED, layer["quantity"], None)
             else:
+                _add_reason(runs_reasons, layer["reason"], layer["quantity"], price)
                 runs_cost += layer["quantity"] * layer["unit_cost"]
                 runs_market += layer["quantity"] * float(price)
 
     listed_qty = sum(listed_by_type.values())
     buckets = [
-        _bucket("stock", "Stock", stock_qty, stock_cost_basis, stock_market, stock_estimated, stock_unpriced),
+        _bucket("stock", "Stock", stock_qty, stock_cost_basis, stock_market, stock_reasons),
     ]
     if runs > _EPS:
         # Quantity is in runs, not items.
         buckets.append(_bucket(
-            "bpc_runs", "Blueprint copies", runs, runs_cost, runs_market, runs_estimated, runs_unpriced,
+            "bpc_runs", "Blueprint copies", runs, runs_cost, runs_market, runs_reasons,
         ))
     buckets += [
         _bucket(
-            "listed", "Listed for sale", listed_qty, listed_take["cost"], listed_market,
-            listed_take["estimated_qty"], listed_take["uncovered"],
+            "listed", "Listed for sale", listed_qty, listed_cost, listed_market, listed_reasons,
             {"comparison_value": listed_comparison if listed_comparison_known else None},
         ),
         _bucket(
             "contracts", "In outstanding contracts", contract_quantity,
-            contract_take["cost"], contract_market if contract_market_known else None,
-            contract_take["estimated_qty"], contract_take["uncovered"],
+            contract_cost, contract_market if contract_market_known else None, contract_reasons,
         ),
-        _bucket("escrow", "Buy-order escrow", None, escrow, escrow, 0.0, 0.0),
+        _bucket("escrow", "Buy-order escrow", None, escrow, escrow),
     ]
     if in_production and int(in_production.get("count") or 0) > 0:
         buckets.append(_bucket(
             "in_production", "In production", float(in_production["count"]),
-            float(in_production["cost"]), None, 0.0, 0.0,
+            float(in_production["cost"]), None,
         ))
     return _finish(buckets)

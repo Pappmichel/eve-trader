@@ -1170,6 +1170,12 @@ export interface UnpricedWealthItem {
   component: string
 }
 
+export interface CapitalEstimate {
+  reason: string
+  quantity: number
+  market_value: number
+}
+
 export interface CapitalBucket {
   key: string
   label: string
@@ -1179,6 +1185,8 @@ export interface CapitalBucket {
   unrealized: number | null
   coverage: number | null
   estimated: boolean
+  // Why part of the cost is an estimate, largest value first.
+  reasons?: CapitalEstimate[]
   comparison_value?: number | null
 }
 
@@ -1187,6 +1195,8 @@ export interface PortfolioCapital {
   // No ledger run, or sharing changed since it: no buckets, total null.
   needs_rebuild?: boolean
   hint?: string | null
+  // Goods held before this moment are the opening stock.
+  cutover_t0?: string | null
   buckets: CapitalBucket[]
   total: {
     cost_basis: number | null

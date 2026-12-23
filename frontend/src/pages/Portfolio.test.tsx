@@ -139,7 +139,7 @@ describe('Portfolio overview', () => {
     expect(await screen.findByText('Tritanium · Alice · Jita · 5')).toBeInTheDocument()
     expect(screen.getAllByText('Alice').length).toBeGreaterThan(0)
     expect(screen.getAllByText('100 ISK · 100%').length).toBeGreaterThan(0)
-    expect(await screen.findByText('From the realized-profit ledger. Cost is the oldest layer of that type.')).toBeInTheDocument()
+    expect(await screen.findByText(/From the realized-profit ledger\. Cost follows the order of a sale/)).toBeInTheDocument()
     expect(screen.getByText('Stock')).toBeInTheDocument()
     expect(screen.getByText('Unrealized 10 ISK')).toBeInTheDocument()
     // The overview also computes Production's stock value; the page no longer reads it.
@@ -262,6 +262,26 @@ describe('Portfolio overview', () => {
     renderPortfolio()
     expect(await screen.findByText(/Without In production/)).toBeInTheDocument()
     expect(await screen.findByText(/1 of 250 types shown/)).toBeInTheDocument()
+  })
+
+  it('names why a capital cost is estimated', async () => {
+    vi.mocked(portfolioApi.capital).mockResolvedValue({
+      source: 'realized-profit ledger',
+      cutover_t0: '2026-09-17T00:04:00Z',
+      buckets: [
+        {
+          key: 'listed', label: 'Listed for sale', quantity: 10, cost_basis: 40, market_value: 50,
+          unrealized: 10, coverage: 0.6, estimated: true,
+          reasons: [
+            { reason: 'opening', quantity: 3, market_value: 20 },
+            { reason: 'unpriced', quantity: 4, market_value: 0 },
+          ],
+        },
+      ],
+      total: { cost_basis: 40, market_value: 50, unrealized: 10, estimated: true, coverage: 0.6, excluded: [] },
+    })
+    renderPortfolio()
+    expect(await screen.findByText(/held before 2026-09-17 · 4 units without a price, left out/)).toBeInTheDocument()
   })
 
   it('shows blueprint copies in runs', async () => {
