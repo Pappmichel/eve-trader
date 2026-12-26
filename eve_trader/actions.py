@@ -627,6 +627,14 @@ def _persist_cleanup_snapshot(rows: list[ShortlistRow], run_ts: str) -> None:
         log.exception("Could not persist in-progress cleanup snapshot for run_ts %s", run_ts)
 
 
+# A new tenant has no shortlist yet: Refresh Shortlist only reprices
+# existing items, so point at the steps that fill it.
+EMPTY_SHORTLIST_MESSAGE = (
+    "Shortlist is empty - run 'Search + Add + Clean Up' first "
+    "(after 'Load Market Groups' and 'Filter Candidates' once)."
+)
+
+
 def _refresh_shortlist_rows(cfg: TradingConfig = TRADING_CONFIG,
                              oauth_cfg: OAuthConfig = OAUTH_CONFIG,
                              progress_callback=None) -> tuple[list[ShortlistItem], list, dict]:
@@ -650,7 +658,7 @@ def _refresh_shortlist_rows(cfg: TradingConfig = TRADING_CONFIG,
     """
     items = storage.load_shortlist()
     if not items:
-        raise ActionError("Shortlist is empty.")
+        raise ActionError(EMPTY_SHORTLIST_MESSAGE)
     tm = TokenManager(oauth_cfg)
     shared_characters = list_shared_trading_characters(tm)
     seller_characters = shared_characters
@@ -1280,7 +1288,7 @@ def do_start_refresh_shortlist() -> dict:
     worker. Shares the per-tenant lock with Search + Add + Clean Up and
     Run Complete Pipeline."""
     if not storage.load_shortlist():
-        raise ActionError("Shortlist is empty.")
+        raise ActionError(EMPTY_SHORTLIST_MESSAGE)
     from . import pipeline_runner
     return pipeline_runner.start_refresh_shortlist()
 
