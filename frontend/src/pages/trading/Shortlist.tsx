@@ -293,7 +293,7 @@ ${sparkTitle('Buy hub', series.hub)}` : 'Loading…'
   if (isLoading) return <DataTable data={[]} columns={columns} isLoading maxHeight={560} />
   if (isError) return <DataTable data={[]} columns={columns} isError onRetry={() => refetch()} maxHeight={560} />
   if (!data || data.length === 0) {
-    return <HintCard>No run yet. Click <b>Refresh Shortlist</b> in the side menu to compute margins and buy recommendations for your shortlist.</HintCard>
+    return <HintCard>No run yet. First time here? Click <b>Load Market Groups</b>, then <b>Filter Candidates</b>, then <b>Search + Add + Clean Up</b> in the side menu to fill the shortlist. After that, <b>Refresh Shortlist</b> recomputes margins and buy recommendations.</HintCard>
   }
 
   return (
